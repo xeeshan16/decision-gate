@@ -184,7 +184,7 @@ class RoutingRuleRecord(Base):
         DateTime(timezone=True), default=lambda: datetime.now(UTC), server_default=func.now()
     )
     drift_check_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
-    """Set when a drift check tightened this rule (or a refresh kept that tightening)."""
+    """Set when a drift check tightened this rule (or a refresh kept or held it)."""
 
     __table_args__ = (
         Index(None, "question_id", "question_version", "created_at"),
@@ -261,8 +261,10 @@ class DriftCheckRecord(Base):
     ``signals`` holds each check's verdict, value, limit and detail. ``action`` says what
     the check did to routing: ``none``, ``tightened`` (a stricter rule replaced
     ``previous_rule_id`` with ``rule_id``), ``suspended`` (the new rule has no auto
-    threshold), ``already_tightened``, ``not_tightened`` (the window's labels support the
-    current threshold) or ``skipped`` (with the reason in ``action_reason``). The alert
+    threshold), ``reselected`` (the auto tier was held after a calibrator change during
+    drift, and the window's labels support a threshold under the new calibrator),
+    ``already_tightened``, ``not_tightened`` (the window's labels support the current
+    threshold) or ``skipped`` (with the reason in ``action_reason``). The alert
     columns record whether the webhook was needed and delivered.
     """
 

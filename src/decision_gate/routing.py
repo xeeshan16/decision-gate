@@ -343,8 +343,9 @@ class RoutingRefresher:
         A refresh selects on every labeled decision, most of them from before the drift, so
         on its own it would undo the tightening. While the latest drift check for the
         question still says ``drift``, the new rule keeps the stricter of the two auto
-        thresholds (no threshold is the strictest). Once a check comes back ``ok``, a
-        refresh may loosen again.
+        thresholds (no threshold is the strictest). If the calibrator changed since the
+        active rule, the auto tier is held instead (see :meth:`_hold_for_new_calibrator`).
+        Once a check comes back ``ok``, a refresh may loosen again.
         """
         if self._drift_checks is None:
             return
@@ -355,7 +356,13 @@ class RoutingRefresher:
         if latest is None or latest.status != "drift":
             return
         if active.calibrator_id != rule.calibrator_id:
-            # A new calibrator changes what the scores mean; the old floor does not apply.
+            self._hold_for_new_calibrator(rule, active, latest.id)
+            return
+        hold = drift_hold(active)
+        if hold is not None and rule.auto_threshold is not None:
+            # Still waiting for a drift check under this calibrator: stay held, and keep
+            # what the next check needs to re-select.
+            self._hold_for_new_calibrator(rule, active, latest.id, hold=hold)
             return
         floor = active.auto_threshold
         if floor is None:
@@ -376,6 +383,62 @@ class RoutingRefresher:
             f"auto threshold {kept}: drift check {latest.id} still reports drift; " + rule.reason,
             1000,
         )
+
+    @staticmethod
+    def _hold_for_new_calibrator(
+        rule: RoutingRuleRecord,
+        active: RoutingRuleRecord,
+        check_id: uuid.UUID,
+        *,
+        hold: dict[str, Any] | None = None,
+    ) -> None:
+        """Hold the auto tier when the calibrator changes while drift is still open.
+
+        The floor a drift check set is a score under the calibrator it was set under, so it
+        cannot be carried over to a new one. The threshold this refresh selected cannot be
+        trusted either: it was selected on every label, most of them from before the drift.
+        Installing it would let the API route on a looser rule until the next drift check
+        replaced it. So the new rule automates nothing, keeps the drift link and records
+        what the next drift check needs: whether the tier was automating at all (a
+        suspended tier stays suspended) and the threshold this refresh selected (a
+        re-selection on the drift window never goes below it).
+        """
+        rule.drift_check_id = active.drift_check_id
+        selected = rule.auto_threshold
+        if selected is None:
+            # Nothing is automated anyway; keeping the drift link is all that is needed.
+            return
+        if hold is None:
+            hold = {
+                "previous_calibrator_id": (
+                    str(active.calibrator_id) if active.calibrator_id else None
+                ),
+                "previous_auto_threshold": active.auto_threshold,
+            }
+        rule.evaluation = {
+            **(rule.evaluation or {}),
+            HOLD_KEY: {**hold, "check_id": str(check_id), "selected_auto_threshold": selected},
+        }
+        rule.auto_threshold = None
+        rule.reason = _clip(
+            f"auto tier held (selected {selected:.4f}): the calibrator changed while drift "
+            f"check {check_id} still reports drift; a drift check under the new calibrator "
+            "decides; " + rule.reason,
+            1000,
+        )
+
+
+HOLD_KEY = "drift_hold"
+"""Where a rule held by a calibrator change during drift records why (in ``evaluation``)."""
+
+
+def drift_hold(rule: RoutingRuleRecord | None) -> dict[str, Any] | None:
+    """The hold a refresh put on ``rule``'s auto tier when the calibrator changed during
+    drift, or ``None`` if the rule is not held."""
+    if rule is None or rule.auto_threshold is not None or rule.drift_check_id is None:
+        return None
+    hold = (rule.evaluation or {}).get(HOLD_KEY)
+    return hold if isinstance(hold, dict) else None
 
 
 def _clip(text: str, limit: int) -> str:
@@ -550,7 +613,13 @@ class Router:
                 f"{label} {score:.4f} >= verify threshold {rule.verify_threshold:.4f}",
             )
         if rule.auto_threshold is None:
-            if rule.drift_check_id is not None:
+            hold = drift_hold(rule)
+            if hold is not None:
+                why = (
+                    "the auto tier is held: the calibrator changed during drift (check "
+                    f"{hold.get('check_id')}) and no drift check has run under the new one yet"
+                )
+            elif rule.drift_check_id is not None:
                 why = f"the auto tier is suspended after drift check {rule.drift_check_id}"
             elif rule.eligible < policy.min_labeled:
                 why = (
@@ -584,6 +653,7 @@ class Router:
 
 
 __all__ = [
+    "HOLD_KEY",
     "TIERS",
     "RefreshResult",
     "Route",
@@ -593,6 +663,7 @@ __all__ = [
     "RoutingPolicy",
     "RoutingRefresher",
     "Tier",
+    "drift_hold",
     "load_routing",
     "parse_routing",
     "sample_unit",

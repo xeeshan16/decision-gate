@@ -37,7 +37,9 @@ class CheckOut(BaseModel):
     signals: list[dict[str, Any]]
     summary: dict[str, Any]
     action: str = Field(
-        description="none, tightened, suspended, already_tightened, not_tightened or skipped."
+        description=(
+            "none, tightened, suspended, reselected, already_tightened, not_tightened or skipped."
+        )
     )
     action_reason: str
     previous_rule_id: uuid.UUID | None

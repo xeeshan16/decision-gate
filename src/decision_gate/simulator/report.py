@@ -20,6 +20,9 @@ from decision_gate.simulator.engine import DecisionTrace, QuestionRun, Simulatio
 PHASES = ("history", "steady", "drift")
 TIERS = ("auto", "verify", "human")
 ACTIONS = ("tightened", "suspended")
+"""Check actions that protect the auto tier (the report's "action" day)."""
+SHOWN = (*ACTIONS, "reselected")
+"""Check actions that change routing, shown with their reason in the timeline."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -230,7 +233,7 @@ def _event_line(event: dict[str, Any]) -> str:
         )
     drifted = ", ".join(n for n, s in event["signals"].items() if s == "drift") or "none"
     line = f"drift check: {event['status']} (signals: {drifted}); action {event['action']}"
-    if event["action"] in ACTIONS:
+    if event["action"] in SHOWN:
         line += f": {event['action_reason']}"
     return line
 
@@ -328,7 +331,7 @@ def render_text(report: dict[str, Any]) -> str:
                 if check is None
                 else f"{check['status']}"
                 + (f" ({', '.join(check['drifted'])})" if check["drifted"] else "")
-                + (f" -> {check['action']}" if check["action"] in ACTIONS else "")
+                + (f" -> {check['action']}" if check["action"] in SHOWN else "")
             )
             out.append(
                 f"  {d['day']:>5} {_num(d['auto_threshold'], '.4f'):>8} "

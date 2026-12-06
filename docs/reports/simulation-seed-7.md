@@ -32,8 +32,8 @@ Events:
 - day 47: drift check: drift (signals: label_psi); action already_tightened
 - day 48: drift check: drift (signals: label_psi); action already_tightened
 - day 49: calibrator v5 activated (isotonic, 6196 labeled decisions)
-- day 49: routing refreshed: auto >= 0.7652, verify >= 0.5000
-- day 49: drift check: drift (signals: label_psi); action tightened: auto threshold raised from 0.7652 to 0.7668: re-selected on 1400 labeled decisions in the window
+- day 49: routing refreshed: auto >= -, verify >= 0.5000
+- day 49: drift check: drift (signals: label_psi); action already_tightened
 
 ## `ticket.queue@v1`
 

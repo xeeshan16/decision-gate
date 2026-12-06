@@ -10,6 +10,7 @@ import uuid
 from collections.abc import Iterator
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -57,11 +58,13 @@ from decision_gate.drift_monitor import (
 )
 from decision_gate.questions import PredicateQuestion, QuestionCatalog
 from decision_gate.routing import (
+    HOLD_KEY,
     Router,
     RoutingConfig,
     RoutingConfigError,
     RoutingPolicy,
     RoutingRefresher,
+    drift_hold,
     parse_routing,
 )
 from decision_gate.selection import GateAnalyzer, SelectionError
@@ -679,6 +682,153 @@ class TestMonitor:
         assert refreshed.reason.startswith("auto threshold kept at 0.9999")
         assert refreshed.verify_threshold is None or refreshed.verify_threshold <= 0.9999
 
+    def test_a_new_calibrator_during_drift_holds_the_auto_tier(
+        self, database_url: str, example_catalog: QuestionCatalog
+    ) -> None:
+        from decision_gate.db.models import CalibratorRecord
+
+        old = prepare(database_url, example_catalog, config())
+        worse = FakeBackend(overconfidence=2.0, oracle=slightly_worse_oracle)
+        end = CURRENT_START + 3000
+        seed(database_url, example_catalog, 3000, start=CURRENT_START, backend=worse)
+        drifting = config(max_label_psi=1e-9)
+        tightened = check(database_url, example_catalog, routing=drifting)
+        assert tightened.action == "tightened", tightened.action_reason
+
+        async def refit_and_refresh(
+            _m: Any, refresher: Any, router: Router, rules: Any, _c: Any
+        ) -> Any:
+            floor = await rules.active(QUESTION, 1)
+            calibrators = refresher._calibrators
+            current = await calibrators.active(QUESTION, 1)
+            # A refit during the drift activates a new calibrator.
+            new = await calibrators.add(
+                CalibratorRecord(
+                    question_id=QUESTION,
+                    question_version=1,
+                    version=0,
+                    method=current.method,
+                    params=current.params,
+                    status="active",
+                    reason="refit during drift",
+                    train_count=current.train_count,
+                    holdout_count=current.holdout_count,
+                    trained_from=current.trained_from,
+                    trained_until=current.trained_until,
+                    evaluation={},
+                )
+            )
+            held = (await refresher.refresh(example_catalog.get(QUESTION))).rule
+            route = await router.route(
+                example_catalog.get(QUESTION),
+                uuid.uuid4(),
+                True,
+                0.9999,
+                {"true": 0.9999, "false": 0.0001},
+            )
+            return floor, new, held, route
+
+        floor, new, held, route = with_monitor(database_url, refit_and_refresh, drifting)
+        # Without the hold, the refresh would install the threshold it selected on every
+        # label, looser than the drift floor, until the next drift check.
+        hold = held.evaluation[HOLD_KEY]
+        assert hold["selected_auto_threshold"] < floor.auto_threshold
+        assert hold["previous_auto_threshold"] == floor.auto_threshold
+        assert hold["check_id"] == str(tightened.id)
+        assert (held.calibrator_id, held.auto_threshold) == (new.id, None)
+        assert held.drift_check_id == tightened.id
+        assert route.tier != "auto"
+        assert route.tier == "verify" or "the auto tier is held" in route.reason
+
+        # A check with too few window labels to select on keeps the tier held.
+        few = check(
+            database_url,
+            example_catalog,
+            at=BASE + timedelta(seconds=end),
+            routing=config(max_label_psi=1e-9, window_hours=150 / 3600),
+        )
+        assert few.status == "drift", few.signals
+        assert few.action == "already_tightened"
+        assert few.action_reason.startswith("auto tier held since the calibrator changed")
+        assert few.rule_id is None
+
+        # The next check that still finds drift re-selects on the window, under the new
+        # calibrator, and never below what the refresh selected.
+        alerter = RecordingAlerter()
+        reselected = check(database_url, example_catalog, routing=drifting, alerter=alerter)
+        assert reselected.status == "drift"
+        assert reselected.action == "reselected", reselected.action_reason
+        assert reselected.previous_rule_id == held.id
+        assert alerter.sent
+        assert alerter.sent[0][1]["action"] == "reselected"
+
+        async def active(_m: Any, _r: Any, _router: Any, rules: Any, _c: Any) -> Any:
+            return await rules.active(QUESTION, 1)
+
+        rule = with_monitor(database_url, active)
+        assert rule.id == reselected.rule_id
+        assert rule.calibrator_id == new.id
+        assert rule.drift_check_id == reselected.id
+        assert HOLD_KEY not in rule.evaluation
+        assert drift_hold(rule) is None
+        # Same scores as the old calibrator, so the same window threshold as the floor.
+        assert rule.auto_threshold == pytest.approx(floor.auto_threshold)
+        assert rule.auto_threshold >= hold["selected_auto_threshold"]
+        assert rule.verify_threshold is None or rule.verify_threshold <= rule.auto_threshold
+        assert old.auto_threshold < rule.auto_threshold
+
+        # From here the rule is an ordinary drift-tightened rule.
+        again = check(database_url, example_catalog, routing=drifting)
+        assert again.action == "not_tightened", again.action_reason
+
+        # A tier that was suspended before the calibrator changed stays suspended.
+        async def suspend_and_hold(
+            _m: Any, refresher: Any, _router: Any, rules: Any, checks: Any
+        ) -> Any:
+            current = await rules.active(QUESTION, 1)
+            suspended_check = DriftCheckRecord(
+                id=uuid.uuid4(),
+                question_id=QUESTION,
+                question_version=1,
+                status="drift",
+                checked_at=CHECK_AT,
+                window_start=CHECK_AT,
+                window_end=CHECK_AT,
+                reference_start=CHECK_AT,
+                reference_end=CHECK_AT,
+                policy={},
+                signals=[],
+                summary={},
+                action="suspended",
+                action_reason="test",
+                previous_rule_id=current.id,
+            )
+            suspended = type(current)(
+                id=uuid.uuid4(),
+                question_id=QUESTION,
+                question_version=1,
+                policy_fingerprint=current.policy_fingerprint,
+                policy=current.policy,
+                calibrator_id=old.calibrator_id,
+                auto_threshold=None,
+                verify_threshold=current.verify_threshold,
+                labeled=current.labeled,
+                eligible=current.eligible,
+                reason="suspended",
+                evaluation={},
+                drift_check_id=suspended_check.id,
+            )
+            await checks.add(suspended_check, suspended)
+            return (await refresher.refresh(example_catalog.get(QUESTION))).rule
+
+        held_off = with_monitor(database_url, suspend_and_hold, drifting)
+        assert held_off.auto_threshold is None
+        assert held_off.evaluation[HOLD_KEY]["previous_auto_threshold"] is None
+        stays = check(database_url, example_catalog, routing=drifting)
+        assert stays.action == "already_tightened"
+        assert stays.action_reason.startswith("the auto tier was already suspended")
+        assert stays.rule_id is None
+
     def test_score_shift_without_labels_suspends_the_auto_tier(
         self, database_url: str, example_catalog: QuestionCatalog
     ) -> None:
@@ -957,9 +1107,38 @@ class TestRespectDrift:
         assert self.respect(_rule(0.9), drifting, _rule(0.8)).auto_threshold == 0.8
         assert self.respect(_rule(0.9, check_id=cid), ok, _rule(0.8)).auto_threshold == 0.8
         assert self.respect(_rule(0.9, check_id=cid), None, _rule(0.8)).auto_threshold == 0.8
-        # A different calibrator: the floor does not apply.
-        other = self.respect(_rule(0.9, check_id=cid, cal=uuid.uuid4()), drifting, _rule(0.8))
-        assert (other.auto_threshold, other.drift_check_id) == (0.8, None)
+        # A different calibrator: the floor cannot be carried over, so the tier is held.
+        old_cal = uuid.uuid4()
+        held = self.respect(_rule(0.9, check_id=cid, cal=old_cal), drifting, _rule(0.8))
+        assert (held.auto_threshold, held.drift_check_id) == (None, cid)
+        assert held.evaluation[HOLD_KEY] == {
+            "previous_calibrator_id": str(old_cal),
+            "previous_auto_threshold": 0.9,
+            "check_id": str(cid),
+            "selected_auto_threshold": 0.8,
+        }
+        assert held.reason.startswith("auto tier held (selected 0.8000): the calibrator changed")
+        assert drift_hold(held) == held.evaluation[HOLD_KEY]
+        # A suspended tier is held the same way; the hold remembers it was suspended.
+        was_off = self.respect(_rule(None, check_id=cid, cal=old_cal), drifting, _rule(0.8))
+        assert was_off.auto_threshold is None
+        assert was_off.evaluation[HOLD_KEY]["previous_auto_threshold"] is None
+        # The refresh found nothing to automate: no hold needed, only the drift link.
+        none = self.respect(_rule(0.9, check_id=cid, cal=old_cal), drifting, _rule(None))
+        assert (none.auto_threshold, none.drift_check_id) == (None, cid)
+        assert HOLD_KEY not in none.evaluation
+        assert drift_hold(none) is None
+        # A second refresh under the new calibrator keeps the hold and its origin.
+        again = self.respect(held, drifting, _rule(0.85))
+        assert (again.auto_threshold, again.drift_check_id) == (None, cid)
+        assert again.evaluation[HOLD_KEY]["previous_auto_threshold"] == 0.9
+        assert again.evaluation[HOLD_KEY]["selected_auto_threshold"] == 0.85
+        # ...unless it finds nothing to automate itself.
+        dropped = self.respect(held, drifting, _rule(None))
+        assert (dropped.auto_threshold, dropped.drift_check_id) == (None, cid)
+        assert HOLD_KEY not in dropped.evaluation
+        # Once drift clears, a refresh restores the tier as usual.
+        assert self.respect(held, ok, _rule(0.8)).auto_threshold == 0.8
         # The refresh found no threshold itself: it stays off, and remembers the drift.
         off = self.respect(_rule(0.9, check_id=cid), drifting, _rule(None))
         assert (off.auto_threshold, off.drift_check_id, off.reason) == (None, cid, "selected")
@@ -970,6 +1149,104 @@ class TestRespectDrift:
         raised = self.respect(_rule(0.9, check_id=cid), drifting, _rule(0.8))
         assert raised.auto_threshold == 0.9
         assert raised.reason.startswith("auto threshold kept at 0.9000")
+
+
+class _Analyzer:
+    """Selects ``threshold`` on any window with 500 eligible labeled decisions."""
+
+    def __init__(self, threshold: float | None) -> None:
+        self.threshold = threshold
+
+    async def thresholds(self, *_: Any, **__: Any) -> Any:
+        selection = SimpleNamespace(threshold=self.threshold, reason="selected on the window")
+        return SimpleNamespace(basis=SimpleNamespace(selection_count=500), selection=selection)
+
+
+def _held(selected: float) -> Any:
+    rule = _rule(None, check_id=uuid.uuid4())
+    rule.evaluation = {
+        HOLD_KEY: {
+            "previous_calibrator_id": None,
+            "previous_auto_threshold": 0.9,
+            "check_id": str(rule.drift_check_id),
+            "selected_auto_threshold": selected,
+        }
+    }
+    return rule
+
+
+class TestReselect:
+    def reselect(self, window: float | None, selected: float) -> tuple[Any, Any]:
+        monitor = DriftMonitor(
+            config(),
+            decisions=None,  # type: ignore[arg-type]
+            outcomes=None,  # type: ignore[arg-type]
+            calibrators=None,  # type: ignore[arg-type]
+            rules=None,  # type: ignore[arg-type]
+            checks=None,  # type: ignore[arg-type]
+            analyzer=_Analyzer(window),  # type: ignore[arg-type]
+        )
+        held = _held(selected)
+        record = DriftCheckRecord(
+            id=uuid.uuid4(),
+            checked_at=CHECK_AT,
+            window_start=CHECK_AT - timedelta(hours=1),
+            window_end=CHECK_AT,
+            signals=[{"name": "label_psi", "status": "drift"}],
+        )
+        policy = config().policy_for(QUESTION)
+        assert policy is not None
+        hold = drift_hold(held)
+        assert hold is not None
+        question = PredicateQuestion(id=QUESTION, prompt="?")
+        rule = run(monitor._reselect(question, record, held, held, policy, hold))
+        return record, rule
+
+    def test_never_below_what_the_refresh_selected(self) -> None:
+        record, rule = self.reselect(0.95, 0.97)
+        assert record.action == "reselected"
+        assert "raised to the 0.9700 the refresh selected on every label" in record.action_reason
+        assert (rule.auto_threshold, rule.verify_threshold) == (0.97, None)
+        assert HOLD_KEY not in rule.evaluation
+        assert rule.evaluation["drift"]["check_id"] == str(record.id)
+
+    def test_the_window_threshold_when_it_is_stricter(self) -> None:
+        record, rule = self.reselect(0.98, 0.97)
+        assert record.action == "reselected"
+        assert "raised" not in record.action_reason
+        assert rule.auto_threshold == 0.98
+
+    def test_stays_held_without_a_window_threshold(self) -> None:
+        record, rule = self.reselect(None, 0.97)
+        assert rule is None
+        assert record.action == "already_tightened"
+        assert "no threshold on the window's labels" in record.action_reason
+
+
+def test_router_explains_a_held_auto_tier() -> None:
+    routing = parse_routing({"questions": {QUESTION: {**POLICY, "require_calibrator": False}}})
+    policy = routing.policy_for(QUESTION)
+    assert policy is not None
+    held = _held(0.97)
+    held.policy_fingerprint = policy.fingerprint()
+
+    class _NoCalibrator:
+        async def active(self, *_: Any) -> None:
+            return None
+
+    router = Router(routing, _Rules(held), _NoCalibrator(), cache_ttl_s=0)  # type: ignore[arg-type]
+    route = run(
+        router.route(
+            PredicateQuestion(id=QUESTION, prompt="?"),
+            uuid.uuid4(),
+            True,
+            0.99,
+            {"true": 0.99, "false": 0.01},
+        )
+    )
+    assert route.tier == "human"
+    assert route.reason.startswith("the auto tier is held: the calibrator changed during drift")
+    assert str(held.drift_check_id) in route.reason
 
 
 def test_alert_payload_for_recovery() -> None:

@@ -27,6 +27,11 @@ suspended (no auto threshold, so those decisions go to verify or to a human). A 
 rule keeps the policy fingerprint and calibrator of the rule it replaces, so the router
 applies it at once, and a routing refresh will not loosen it while the drift persists.
 
+When a refit activates a new calibrator while drift is open, the refresh that follows
+holds the auto tier (see :func:`decision_gate.routing.drift_hold`). The next check that
+still finds drift re-selects the auto threshold on the window, scored with the new
+calibrator (``reselected``); a check that finds no drift lets the next refresh restore it.
+
 An alert goes out when a question enters drift, when the monitor changes its routing,
 and when a question that was drifting checks out ``ok`` again.
 """
@@ -66,7 +71,7 @@ from decision_gate.metrics import ece_interval, expected_calibration_error
 from decision_gate.questions import ScoreQuestion
 from decision_gate.refit import calibration_data
 from decision_gate.reviews import Clock, as_utc, utc_now
-from decision_gate.routing import RoutingConfig, RoutingPolicy
+from decision_gate.routing import HOLD_KEY, RoutingConfig, RoutingPolicy, drift_hold
 from decision_gate.selection import AnyQuestion, GateAnalyzer, SelectionError
 
 EVENT_DETECTED = "drift.detected"
@@ -250,8 +255,16 @@ class DriftMonitor:
             )
             return None
         if current.auto_threshold is None:
+            hold = drift_hold(current)
+            if hold is not None and hold.get("previous_auto_threshold") is not None:
+                return await self._reselect(question, check, current, active, policy, hold)
             check.action = "already_tightened" if current.drift_check_id else "none"
             check.action_reason = "the rule has no auto threshold; nothing is automated"
+            if hold is not None:
+                check.action_reason = (
+                    "the auto tier was already suspended when the calibrator changed during "
+                    "drift; it stays suspended until a check finds no drift"
+                )
             return None
 
         old = current.auto_threshold
@@ -273,7 +286,59 @@ class DriftMonitor:
         else:
             check.action = "tightened"
             check.action_reason = f"auto threshold raised from {old:.4f} to {threshold:.4f}: {why}"
+        return self._replacement(check, current, active, threshold, verify)
+
+    async def _reselect(
+        self,
+        question: AnyQuestion,
+        check: DriftCheckRecord,
+        current: RoutingRuleRecord,
+        active: RoutingRuleRecord | None,
+        policy: RoutingPolicy,
+        hold: dict[str, Any],
+    ) -> RoutingRuleRecord | None:
+        """The first drift checks under a calibrator activated during drift.
+
+        The refresh held the auto tier because neither the old floor nor its own selection
+        could be trusted (see :func:`decision_gate.routing.drift_hold`). Drift is still
+        there, so do what a tightening does: select on the window's labels alone, scored
+        with the new calibrator, and never go below the threshold the refresh selected.
+        Until the window supports a threshold the tier stays held, and each check tries
+        again.
+        """
+        threshold, why = await self._window_threshold(question, policy, check)
+        if threshold is None:
+            check.action = "already_tightened"
+            check.action_reason = (
+                f"auto tier held since the calibrator changed during drift; {why}"
+            )[:1000]
+            return None
+        selected = hold.get("selected_auto_threshold")
+        if isinstance(selected, (int, float)) and selected > threshold:
+            threshold = float(selected)
+            why += f"; raised to the {threshold:.4f} the refresh selected on every label"
+        verify = current.verify_threshold
+        if verify is not None:
+            verify = min(verify, threshold)
+        check.action = "reselected"
+        check.action_reason = (
+            f"auto threshold {threshold:.4f} after the calibrator changed during drift "
+            f"(the auto tier was held): {why}"
+        )
+        return self._replacement(check, current, active, threshold, verify)
+
+    @staticmethod
+    def _replacement(
+        check: DriftCheckRecord,
+        current: RoutingRuleRecord,
+        active: RoutingRuleRecord | None,
+        threshold: float | None,
+        verify: float | None,
+    ) -> RoutingRuleRecord:
+        """The rule a check installs in place of ``current``: same policy and calibrator."""
         drifted = [s["name"] for s in check.signals if s["status"] == "drift"]
+        evaluation = {k: v for k, v in (current.evaluation or {}).items() if k != HOLD_KEY}
+        evaluation["drift"] = {"check_id": str(check.id), "replaced_rule_id": str(current.id)}
         rule = RoutingRuleRecord(
             id=uuid.uuid4(),
             question_id=current.question_id,
@@ -290,10 +355,7 @@ class DriftMonitor:
                 f"drift ({', '.join(drifted)}) at {check.checked_at:%Y-%m-%d %H:%M}Z: "
                 f"{check.action_reason}"
             )[:1000],
-            evaluation={
-                **(current.evaluation or {}),
-                "drift": {"check_id": str(check.id), "replaced_rule_id": str(current.id)},
-            },
+            evaluation=evaluation,
             drift_check_id=check.id,
             created_at=check.checked_at,
         )
@@ -337,7 +399,7 @@ class DriftMonitor:
         if check.status == "drift" and (
             previous is None
             or previous.status != "drift"
-            or check.action in ("tightened", "suspended")
+            or check.action in ("tightened", "suspended", "reselected")
         ):
             event = EVENT_DETECTED
         elif check.status == "ok" and previous is not None and previous.status == "drift":

@@ -5,7 +5,8 @@ Each pass runs three steps over the question catalog:
 1. **Refit** every question version's calibrator on its labels. A new calibrator is only
    activated when it beats the active one on held-out data.
 2. **Refresh routing** for every routed question, so thresholds are selected on the
-   newest active calibrator. The refresher already keeps any drift tightening in force.
+   newest active calibrator. The refresher already keeps any drift tightening in force,
+   and holds the auto tier when the calibrator changed during open drift.
 3. **Check drift** for every monitored question, last, so a tightening lands on the rule
    just stored rather than being overwritten by a refresh later in the same pass.
 
