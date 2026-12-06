@@ -114,8 +114,9 @@ The loop closes in the background:
    under and goes stale, sending everything to a person, when either changes.
 4. **Drift checks**: score PSI, outcome-mix PSI, windowed ECE with a bootstrap interval
    and the auto tier's observed error. On drift the auto threshold is raised or the tier
-   suspended, a refresh will not undo it while the drift lasts, and a signed webhook
-   alert is sent.
+   suspended, a refresh will not undo it while the drift lasts (a refit that activates a
+   new calibrator holds the auto tier until a drift check re-selects it under the new
+   one), and a signed webhook alert is sent.
 
 A separate `dgate worker` process runs steps 2–4 on a timer; a PostgreSQL advisory lock
 keeps extra replicas from doing the work twice. A candidate model can answer the same
@@ -369,12 +370,6 @@ CI runs on every push:
   strictly better on held-out log loss, so a negligible gain still makes the routing rule
   stale and sends traffic to people until the next refresh. A margin, or a paired test,
   would avoid needless churn.
-- **Keep the drift hold across a new calibrator.** The floor a drift check puts on the auto
-  threshold is tied to the calibrator it was set under. When a refit activates a new
-  calibrator while drift is still open, the next refresh may loosen the threshold, and only
-  the drift check that follows in the same pass tightens it again (in the short simulation
-  above, day 28: 0.4192, then 0.9851). Keeping the tier suspended until a drift check on the
-  new calibrator passes would close that window entirely.
 - **A reviewer UI.** The queue has a complete API (claim, release, resolve, stats) but no
   front end; a small page per question with the answer set highlighted would make it
   usable by a support team.

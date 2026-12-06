@@ -892,3 +892,51 @@ than changed on the last day.
 from this environment); CI builds and runs them on every push.
 
 **Next steps:** see "What I'd do next" in the README.
+
+## Maintenance (2026-12-06): keep the drift hold across a new calibrator
+
+The second "What I'd do next" item, fixed. When a refit activated a new calibrator while
+drift was still open, the routing refresh dropped the drift floor (it is a score under the
+old calibrator) and installed the threshold it selected on every label, most of them from
+before the drift. The drift check later in the same pass usually tightened it again, but
+the API could route on the looser rule in between.
+
+**What changed**
+
+- `RoutingRefresher` now **holds** the auto tier in that case: the new rule automates
+  nothing, keeps the drift link (`drift_check_id`) and records `evaluation.drift_hold`
+  (the previous calibrator and threshold, and the threshold the refresh selected). A
+  second refresh under the same new calibrator keeps the hold.
+- `DriftMonitor`: the next check that still finds drift re-selects the auto threshold on
+  the window's labels, scored with the new calibrator, never below what the refresh
+  selected. That is a new action, `reselected`, which sends a `drift.detected` alert. If
+  the window can't support a threshold yet, the tier stays held and each check tries
+  again. A tier that was already suspended before the refit stays suspended until a check
+  finds no drift, as it would under the old calibrator. A check that finds no drift lets
+  the next refresh restore the tier, as before.
+- The router explains a held tier ("the auto tier is held: the calibrator changed during
+  drift ..."), and the simulator report shows `reselected` with its reason.
+- Side fix: when the refresh found no auto threshold on its own after a calibrator change,
+  the drift link was dropped too, so the next check reported `none` instead of
+  `already_tightened`. The link is now kept.
+
+**Seen in the simulations**
+
+- Short run (`-n 200 --history-days 14 --steady-days 7 --drift-days 7 --refit-every 7`),
+  `refund.eligible`, day 28: before, the refresh installed an auto threshold of 0.4192
+  (accepting 100% of decisions) and the check raised it to 0.9851. Now the refresh holds
+  the tier, and since it was already suspended on day 26, it stays suspended.
+  `ticket.queue` day 28 now reports `already_tightened` instead of `none`.
+- The committed seed-7 report changed in exactly one place: `refund.eligible` day 49, where
+  calibrator v5 was activated during drift. The refresh no longer installs 0.7652 (then
+  raised to 0.7668 by the check); the tier stays suspended. The results table and the
+  diagrams are unchanged (the day-49 rule would only apply to day 50).
+
+**Tests:** new unit tests for each hold branch in `_respect_drift`, the `_reselect` paths
+(window threshold stricter, raised to the refresh's selection, no threshold yet) and the
+router's reason, plus an end-to-end scenario on SQLite and PostgreSQL 16: a drift-tightened
+rule, a new calibrator, a held refresh, a check with too few window labels (still held), a
+check that re-selects (`reselected`, alert sent, hold cleared), a `not_tightened` check on
+the re-selected rule, then a tier suspended before a refit that stays suspended. Full suite
+on PostgreSQL 16: 790 passed, 2 skipped (the stack e2e test and one SQLite-only skip),
+100% line and branch coverage; ruff and strict mypy clean.

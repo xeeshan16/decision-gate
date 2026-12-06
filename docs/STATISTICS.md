@@ -167,7 +167,9 @@ earliest warning; the auto-tier error check is the one tied directly to the prom
 
 On drift, the default action is to **tighten**: re-select the auto threshold on the
 window's own labels, or **suspend** the auto tier when there are too few of them. A routing
-refresh cannot loosen a tightened rule while drift lasts. Signed webhooks report
+refresh cannot loosen a tightened rule while drift lasts, and when a refit activates a new
+calibrator during drift, the refresh holds the auto tier until a drift check under the new
+calibrator re-selects the threshold on the window's labels. Signed webhooks report
 `drift.detected` and `drift.recovered`.
 
 ## 7. Comparing two models

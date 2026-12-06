@@ -625,6 +625,26 @@ own it would undo the tightening. While the latest check for a question still sa
 `drift`, a refresh keeps the stricter of the two auto thresholds. Once a check comes back
 `ok`, the next refresh may loosen again.
 
+**A new calibrator during drift.** A refit can activate a new calibrator while drift is
+still open. The floor the drift check set is a score under the old calibrator, so it cannot
+be carried over, and the threshold the refresh selects is the loose one it would pick from
+mostly pre-drift labels. So the refresh **holds** the auto tier instead: the new rule
+automates nothing, keeps the drift link, and records the hold under `evaluation.drift_hold`
+(the old threshold and the one the refresh selected). Decisions route to verify or to a
+human ("the auto tier is held"). The next drift check decides:
+
+- still drift, and the tier was automating before the refit: the check re-selects the auto
+  threshold on the window's labels, scored with the new calibrator, never below the
+  threshold the refresh selected (`reselected`, with an alert). If the window cannot
+  support a threshold yet, the tier stays held and the next check tries again;
+- still drift, and the tier was already suspended before the refit: it stays suspended;
+- no drift: the next refresh restores the tier as usual.
+
+The API never routes on a rule looser than the drift allows, even between the refresh and
+the check in one worker pass. (In the seed-7 simulation, `refund.eligible` was suspended
+when calibrator v5 was activated on day 49; before this hold, that refresh installed an
+auto threshold of 0.7652 until the check in the same pass raised it to 0.7668.)
+
 **Alerts.** Set `DGATE_DRIFT_WEBHOOK_URL` and the monitor POSTs JSON when a question enters
 drift, when it changes routing, and when a drifting question checks out `ok` again
 (`drift.detected`, `drift.recovered`); repeated checks of the same drift stay quiet. With
