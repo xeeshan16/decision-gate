@@ -110,6 +110,31 @@ DatabaseURL = Annotated[
     str | None,
     typer.Option("--url", help="Database URL. Defaults to DGATE_DATABASE_URL."),
 ]
+MinImprovementOption = Annotated[
+    float,
+    typer.Option(
+        min=0.0,
+        max=1.0,
+        help="Held-out log loss (nats per decision) a new calibrator must gain over the "
+        "active one to replace it.",
+    ),
+]
+ImprovementConfidenceOption = Annotated[
+    float,
+    typer.Option(
+        min=0.0,
+        max=0.9999,
+        help="One-sided confidence for that paired improvement, e.g. 0.95; 0 (the default) "
+        "compares the plain mean.",
+    ),
+]
+
+
+def _improvement_options(min_improvement: float, confidence: float) -> dict[str, Any]:
+    return {
+        "min_improvement": min_improvement,
+        "improvement_confidence": confidence if confidence > 0 else None,
+    }
 
 
 @app.command()
@@ -121,6 +146,8 @@ def worker(
     min_count: Annotated[
         int, typer.Option(min=2, help="Refit only question versions with this many labels.")
     ] = 100,
+    min_improvement: MinImprovementOption = 0.0,
+    improvement_confidence: ImprovementConfidenceOption = 0.0,
     routing: Annotated[
         Path | None,
         typer.Option("--routing", "-r", help="Routing policies. Default: DGATE_ROUTING_FILE."),
@@ -158,7 +185,10 @@ def worker(
                 catalog.questions,
                 config,
                 alerter=Settings().drift_alerter(),
-                refit_options={"min_count": min_count},
+                refit_options={
+                    "min_count": min_count,
+                    **_improvement_options(min_improvement, improvement_confidence),
+                },
             )
             if once:
                 report = await gate.run_once()
@@ -765,11 +795,18 @@ def calibrators_refit(
     activate: Annotated[
         bool, typer.Option("--activate/--no-activate", help="Activate a fit that helps.")
     ] = True,
+    min_improvement: MinImprovementOption = 0.0,
+    improvement_confidence: ImprovementConfidenceOption = 0.0,
     questions: OptionalCatalogPath = None,
     as_json: Annotated[bool, typer.Option("--json", help="Print JSON instead.")] = False,
     url: DatabaseURL = None,
 ) -> None:
-    """Fit calibrators on labeled decisions; activate the best one if it beats the rest."""
+    """Fit calibrators on labeled decisions; activate the best one if it beats the rest.
+
+    A fit replaces the active calibrator only if its paired held-out log-loss improvement
+    exceeds --min-improvement; with --improvement-confidence, its lower confidence bound
+    must.
+    """
     from decision_gate.calibrators import CalibrationError
     from decision_gate.refit import METHOD_CHOICES
 
@@ -793,6 +830,7 @@ def calibrators_refit(
         "since": _as_utc(since),
         "until": _as_utc(until),
         "activate": activate,
+        **_improvement_options(min_improvement, improvement_confidence),
     }
 
     async def work(job: Any, _calibrators: Any) -> list[RefitResult]:
@@ -1966,6 +2004,8 @@ def simulate_run(
     refit_every: Annotated[
         int, typer.Option(min=0, help="Refit and refresh every N days after history (0: once).")
     ] = 7,
+    min_improvement: MinImprovementOption = 0.0,
+    improvement_confidence: ImprovementConfidenceOption = 0.0,
     routing: Annotated[
         Path | None,
         typer.Option("--routing", "-r", help="Routing policies. Default: built-in examples."),
@@ -2013,6 +2053,7 @@ def simulate_run(
             outcome_rate=outcome_rate,
             outcome_delay_days=outcome_delay_days,
             refit_every_days=refit_every,
+            **_improvement_options(min_improvement, improvement_confidence),
         )
         from decision_gate.simulator.datasets import make_dataset
 

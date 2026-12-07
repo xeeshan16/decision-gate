@@ -10,9 +10,20 @@ For one question version the job:
 3. fits every candidate method on the training split and scores each, the raw scores and
    the currently active calibrator on the held-out split (ECE, Brier, log loss);
 4. picks the candidate with the lowest held-out log loss (a proper scoring rule; Brier
-   breaks ties) and stores it. It becomes ``active`` only if it beats both the raw scores
-   and the active calibrator on that same held-out data; otherwise it is stored as
-   ``rejected`` (or ``candidate`` when activation was not requested) with the reason.
+   breaks ties) and stores it. It becomes ``active`` only if it beats the raw scores and
+   clears the incumbent (the active calibrator, or the raw scores when none is active) on
+   that same held-out data; otherwise it is stored as ``rejected`` (or ``candidate`` when
+   activation was not requested) with the reason.
+
+"Clears the incumbent" is a paired comparison, stored with every fit. On each held-out
+decision the job takes the incumbent's log loss minus the candidate's. By default the
+candidate clears the incumbent when the mean of those differences is positive, which is
+the same as a lower held-out log loss (Brier breaks exact ties). Every activation changes
+the scores the routing thresholds were selected on, so to avoid churn from negligible
+gains, ``min_improvement`` (nats per decision) raises the bar, and
+``improvement_confidence`` compares the one-sided lower confidence bound of the mean
+instead of the mean itself. Both are waived when the active calibrator no longer beats the
+raw scores on the held-out data: it has no gain left to protect.
 
 The stored calibrator is the one fitted on the training split, i.e. exactly the model the
 held-out numbers describe. Nothing is stored when there are too few labels.
@@ -24,6 +35,7 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from statistics import NormalDist
 from typing import Any, Literal, get_args
 
 import numpy as np
@@ -40,7 +52,7 @@ from decision_gate.calibrators import (
 )
 from decision_gate.db.models import CalibratorRecord
 from decision_gate.db.repository import CalibratorRepository, LabeledRow, OutcomeRepository
-from decision_gate.metrics import calibration_metrics
+from decision_gate.metrics import calibration_metrics, log_losses
 
 MethodChoice = Literal["auto", "platt", "isotonic", "temperature"]
 METHOD_CHOICES: tuple[MethodChoice, ...] = get_args(MethodChoice)
@@ -48,6 +60,15 @@ RefitOutcome = Literal["activated", "candidate", "rejected", "skipped"]
 
 DEFAULT_HOLDOUT = 0.3
 DEFAULT_MIN_COUNT = 100
+# By default a new calibrator only has to beat the active one on held-out log loss (Brier
+# breaks exact ties). A paired test (a one-sided confidence, e.g. 0.95) and a margin in
+# nats per decision are opt-in: in the seed-7 simulation the test kept a calibrator whose
+# auto tier then erred more, because log loss averages over every score while routing
+# depends on the few above the threshold (docs/STATISTICS.md, section 3).
+DEFAULT_IMPROVEMENT_CONFIDENCE: float | None = None
+DEFAULT_MIN_IMPROVEMENT = 0.0
+# Float noise when comparing a mean or bound with the margin.
+_TOLERANCE = 1e-12
 # Isotonic regression has as many free steps as the data allow; below this many training
 # decisions it mostly memorises noise, so "auto" leaves it out.
 ISOTONIC_MIN_TRAIN = 200
@@ -110,6 +131,130 @@ def _better(a: dict[str, float], b: dict[str, float]) -> bool:
 
 
 @dataclass(frozen=True, slots=True)
+class Comparison:
+    """The paired held-out comparison of the best candidate against the incumbent.
+
+    ``mean_improvement`` is the incumbent's mean log loss minus the candidate's
+    (positive: the candidate is better); ``brier_improvement`` is the same for the Brier
+    score, and ``std_error`` the standard error of the mean log-loss difference (``None``
+    with fewer than two decisions). ``lower_bound`` is the one-sided normal-theory lower
+    confidence bound of the mean, ``None`` when no confidence was asked for. ``waived``
+    means a margin or confidence was asked for but did not apply, because the incumbent
+    no longer beats the raw scores.
+    """
+
+    n: int
+    mean_improvement: float
+    brier_improvement: float
+    std_error: float | None
+    confidence: float | None
+    lower_bound: float | None
+    min_improvement: float
+    waived: bool
+    cleared: bool
+
+    @property
+    def basis(self) -> float:
+        """What is compared with the margin: the lower bound, or the mean without one."""
+        return self.mean_improvement if self.lower_bound is None else self.lower_bound
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "n": self.n,
+            "mean_improvement": self.mean_improvement,
+            "brier_improvement": self.brier_improvement,
+            "std_error": self.std_error,
+            "confidence": self.confidence,
+            "lower_bound": self.lower_bound,
+            "min_improvement": self.min_improvement,
+            "waived": self.waived,
+            "cleared": self.cleared,
+        }
+
+
+def compare_with_incumbent(
+    candidate: np.ndarray,
+    incumbent: np.ndarray,
+    correct: np.ndarray,
+    *,
+    min_improvement: float = DEFAULT_MIN_IMPROVEMENT,
+    confidence: float | None = DEFAULT_IMPROVEMENT_CONFIDENCE,
+    incumbent_beats_raw: bool = True,
+) -> Comparison:
+    """Whether ``candidate`` probabilities clear ``incumbent`` ones on the same decisions.
+
+    The per-decision log-loss differences are paired, so the large decision-to-decision
+    variation that both calibrators share cancels out; what is left is the variation of
+    the improvement itself. The bound uses the normal approximation to the mean, which is
+    reasonable for the hundreds of held-out decisions a refit normally has. With fewer
+    than two decisions there is no spread to estimate and the bound is minus infinity.
+
+    Without a confidence and a margin this is the plain rule "lower mean log loss, Brier
+    breaks exact ties". ``incumbent_beats_raw=False`` waives the margin and the bound: the
+    candidate then only has to be no worse than the incumbent (the refit job separately
+    requires it to beat the raw scores).
+    """
+    diffs = log_losses(incumbent, correct) - log_losses(candidate, correct)
+    n = int(diffs.size)
+    mean = float(np.mean(diffs))
+    y = np.asarray(correct, dtype=np.float64)
+    brier_gain = float(np.mean((incumbent - y) ** 2) - np.mean((candidate - y) ** 2))
+    std_error = float(np.std(diffs, ddof=1) / math.sqrt(n)) if n >= 2 else None
+    lower: float | None = None
+    if confidence is not None:
+        z = NormalDist().inv_cdf(confidence)
+        lower = -math.inf if std_error is None else mean - z * std_error
+    basis = mean if lower is None else lower
+    cleared = basis > min_improvement + _TOLERANCE
+    plain = lower is None and min_improvement == 0.0
+    if plain and abs(mean) <= _TOLERANCE:
+        cleared = brier_gain > _TOLERANCE
+    waived = not incumbent_beats_raw and not plain
+    return Comparison(
+        n=n,
+        mean_improvement=mean,
+        brier_improvement=brier_gain,
+        std_error=std_error,
+        confidence=confidence,
+        lower_bound=lower,
+        min_improvement=min_improvement,
+        waived=waived,
+        # Waived: no margin and no bound, only "not worse than the active calibrator".
+        cleared=mean >= -_TOLERANCE if waived else cleared,
+    )
+
+
+def _bound_text(comparison: Comparison) -> str:
+    assert comparison.confidence is not None
+    assert comparison.lower_bound is not None
+    percent = round(comparison.confidence * 100, 4)
+    return f"{percent:g}% lower bound {comparison.lower_bound:.4f}"
+
+
+def _not_cleared(best: str, ll: float, against: str, c: Comparison) -> str:
+    if c.mean_improvement <= _TOLERANCE:
+        return f"{best} held-out log loss {ll:.4f} does not beat {against}"
+    gain = f"{best} held-out log loss {ll:.4f} improves on {against} by {c.mean_improvement:.4f}"
+    margin = f"the minimum improvement {c.min_improvement:g}"
+    if c.lower_bound is None:
+        return f"{gain}, not more than {margin}"
+    if math.isinf(c.lower_bound):
+        return f"{gain}, but {c.n} held-out decision is too few to bound the improvement"
+    return f"{gain}, but its {_bound_text(c)} does not clear {margin}"
+
+
+def _cleared(c: Comparison, incumbent: dict[str, Any] | None) -> str:
+    if c.waived:
+        assert incumbent is not None
+        return f" (active v{incumbent['version']} no longer beats raw: no minimum improvement)"
+    if c.lower_bound is None:
+        if c.min_improvement == 0.0:
+            return ""  # the plain rule: "beats active vN" already says it
+        return f" (improvement {c.mean_improvement:.4f} > {c.min_improvement:g})"
+    return f" (improvement {c.mean_improvement:.4f}, {_bound_text(c)} > {c.min_improvement:g})"
+
+
+@dataclass(frozen=True, slots=True)
 class RefitResult:
     question_id: str
     question_version: int
@@ -139,6 +284,8 @@ class RefitJob:
         since: datetime | None = None,
         until: datetime | None = None,
         activate: bool = True,
+        min_improvement: float = DEFAULT_MIN_IMPROVEMENT,
+        improvement_confidence: float | None = DEFAULT_IMPROVEMENT_CONFIDENCE,
     ) -> RefitResult:
         if method not in METHOD_CHOICES:
             raise CalibrationError(f"unknown method {method!r}; choose from {METHOD_CHOICES}")
@@ -146,6 +293,13 @@ class RefitJob:
             raise CalibrationError("holdout must be strictly between 0 and 1")
         if min_count < 2:
             raise CalibrationError("min_count must be at least 2")
+        if not (math.isfinite(min_improvement) and min_improvement >= 0.0):
+            raise CalibrationError("min_improvement must be a non-negative number of nats")
+        if improvement_confidence is not None and not 0.0 < improvement_confidence < 1.0:
+            raise CalibrationError(
+                "improvement_confidence must be strictly between 0 and 1, or None to compare "
+                "the plain mean improvement"
+            )
         rows = await self._outcomes.labeled_rows(
             question_id=question_id, question_version=question_version, since=since, until=until
         )
@@ -179,15 +333,31 @@ class RefitJob:
 
         incumbent_record = await self._calibrators.active(question_id, question_version)
         incumbent: dict[str, Any] | None = None
+        comparison: Comparison | None = None
+        against = f"raw {raw['log_loss']:.4f}"
+        candidate_predicted = fitted[best].predict(test)
         if incumbent_record is not None:
             try:
                 current = load_calibrator(incumbent_record.method, incumbent_record.params)
+                incumbent_predicted = current.predict(test)
                 incumbent = {
                     "id": str(incumbent_record.id),
                     "version": incumbent_record.version,
                     "method": incumbent_record.method,
-                    **score(current.predict(test), test.correct),
+                    **score(incumbent_predicted, test.correct),
                 }
+                against = (
+                    f"active v{incumbent['version']} ({incumbent['method']}) "
+                    f"{incumbent['log_loss']:.4f}"
+                )
+                comparison = compare_with_incumbent(
+                    candidate_predicted,
+                    incumbent_predicted,
+                    test.correct,
+                    min_improvement=min_improvement,
+                    confidence=improvement_confidence,
+                    incumbent_beats_raw=_better(incumbent, raw),
+                )
             except CalibrationError as exc:
                 # E.g. a temperature scaler while some held-out decisions lack a
                 # distribution. It cannot be compared, so it does not block a new one.
@@ -197,30 +367,35 @@ class RefitJob:
                     "method": incumbent_record.method,
                     "error": str(exc),
                 }
+        compared_with = "active"
+        if comparison is None:
+            # No active calibrator, or one that cannot be scored: the raw scores are what
+            # routing would otherwise run on, so they are the incumbent.
+            compared_with = "raw"
+            comparison = compare_with_incumbent(
+                candidate_predicted,
+                test.confidences,
+                test.correct,
+                min_improvement=min_improvement,
+                confidence=improvement_confidence,
+            )
 
         beats_raw = _better(scores[best], raw)
-        beats_incumbent = (
-            incumbent is None or "error" in incumbent or _better(scores[best], incumbent)
-        )
         ll = scores[best]["log_loss"]
         if not beats_raw:
             status, reason = (
                 "rejected",
                 f"{best} held-out log loss {ll:.4f} does not beat raw {raw['log_loss']:.4f}",
             )
-        elif not beats_incumbent:
-            assert incumbent is not None
-            status, reason = (
-                "rejected",
-                f"{best} held-out log loss {ll:.4f} does not beat active "
-                f"v{incumbent['version']} ({incumbent['method']}) {incumbent['log_loss']:.4f}",
-            )
+        elif not comparison.cleared:
+            status, reason = "rejected", _not_cleared(best, ll, against, comparison)
         else:
             vs = f"raw {raw['log_loss']:.4f}"
             if incumbent is not None and "log_loss" in incumbent:
                 vs += f", active v{incumbent['version']} {incumbent['log_loss']:.4f}"
             status = "active" if activate else "candidate"
             reason = f"{best} held-out log loss {ll:.4f} beats {vs}"
+            reason += _cleared(comparison, incumbent)
 
         record = CalibratorRecord(
             question_id=question_id,
@@ -241,6 +416,7 @@ class RefitJob:
                 "calibrated": scores[best],
                 "candidates": scores,
                 "incumbent": incumbent,
+                "comparison": {"against": compared_with, **comparison.as_dict()},
             },
         )
         stored = await self._calibrators.add(record)
@@ -259,14 +435,18 @@ class RefitJob:
 
 __all__ = [
     "DEFAULT_HOLDOUT",
+    "DEFAULT_IMPROVEMENT_CONFIDENCE",
     "DEFAULT_MIN_COUNT",
+    "DEFAULT_MIN_IMPROVEMENT",
     "ISOTONIC_MIN_TRAIN",
     "METHODS",
     "METHOD_CHOICES",
+    "Comparison",
     "MethodChoice",
     "RefitJob",
     "RefitOutcome",
     "RefitResult",
     "calibration_data",
     "candidate_methods",
+    "compare_with_incumbent",
 ]

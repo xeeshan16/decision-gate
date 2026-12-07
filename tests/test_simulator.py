@@ -210,6 +210,9 @@ class TestConfig:
             ("outcome_rate", -0.1, "outcome_rate"),
             ("outcome_delay_days", -1.0, "outcome_delay_days"),
             ("refit_every_days", -1, "refit_every_days"),
+            ("min_improvement", -0.1, "min_improvement"),
+            ("min_improvement", float("inf"), "min_improvement"),
+            ("improvement_confidence", 1.0, "improvement_confidence"),
             ("start", datetime(2026, 1, 1), "timezone"),
         ],
     )
@@ -348,6 +351,25 @@ class TestReport:
             assert q["findings"]["drift_starts_day"] == 6
         assert "calibrator v1 activated" in text
         assert "| phase |" in markdown
+        assert "must improve" not in markdown  # the default promotion rule is not spelled out
+        assert report["config"]["improvement_confidence"] is None
+
+    def test_promotion_rule_is_passed_to_every_refit(self) -> None:
+        report = analyze(run_small(improvement_confidence=0.9, min_improvement=0.001))
+        rule = (
+            "a new calibrator must improve held-out log loss by more than 0.001 "
+            "with 90% confidence (paired)"
+        )
+        assert rule in render_text(report).splitlines()[0]
+        assert rule in render_markdown(report)
+        refits = [e for q in report["questions"] for e in q["events"] if e["kind"] == "refit"]
+        compared = [e for e in refits if (e["evaluation"] or {}).get("comparison")]
+        assert compared, "later refits are compared with the active calibrator"
+        for event in compared:
+            assert event["evaluation"]["comparison"]["confidence"] == 0.9
+            assert event["evaluation"]["comparison"]["min_improvement"] == 0.001
+        margin_only = render_text(analyze(run_small(min_improvement=0.001))).splitlines()[0]
+        assert margin_only.endswith("must improve held-out log loss by more than 0.001")
 
     def test_findings(self) -> None:
         cfg = SimulationConfig(per_day=2, history_days=1, steady_days=2, drift_days=3)

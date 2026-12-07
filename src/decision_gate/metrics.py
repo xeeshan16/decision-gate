@@ -83,11 +83,17 @@ def brier_score(confidences: Confidences, correct: Correctness) -> float:
     return float(np.mean((c - y) ** 2))
 
 
-def log_loss(confidences: Confidences, correct: Correctness) -> float:
-    """Binary cross-entropy of confidence against correctness, in nats."""
+def log_losses(confidences: Confidences, correct: Correctness) -> FloatArray:
+    """Per-decision binary cross-entropy, in nats. Its mean is :func:`log_loss`."""
     c, y = _as_pairs(confidences, correct)
     c = np.clip(c, LOG_EPSILON, 1.0 - LOG_EPSILON)
-    return float(-np.mean(y * np.log(c) + (1.0 - y) * np.log1p(-c)))
+    losses: FloatArray = -(y * np.log(c) + (1.0 - y) * np.log1p(-c))
+    return losses
+
+
+def log_loss(confidences: Confidences, correct: Correctness) -> float:
+    """Binary cross-entropy of confidence against correctness, in nats."""
+    return float(np.mean(log_losses(confidences, correct)))
 
 
 def _bin_members(

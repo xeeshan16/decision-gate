@@ -188,6 +188,8 @@ def analyze(result: SimulationResult) -> dict[str, Any]:
             "outcome_rate": cfg.outcome_rate,
             "outcome_delay_days": cfg.outcome_delay_days,
             "refit_every_days": cfg.refit_every_days,
+            "min_improvement": cfg.min_improvement,
+            "improvement_confidence": cfg.improvement_confidence,
             "start": cfg.start.isoformat(),
         },
         "database_url": result.database_url,
@@ -294,7 +296,7 @@ def render_text(report: dict[str, Any]) -> str:
     out = [
         f"decision-gate simulation: seed {cfg['seed']}, {cfg['per_day']} decisions per day "
         f"per question, {cfg['history_days']} + {cfg['steady_days']} + {cfg['drift_days']} "
-        "days (history + steady + drift)",
+        f"days (history + steady + drift){_promotion_rule(cfg)}",
         "",
     ]
     for q in report["questions"]:
@@ -347,6 +349,18 @@ def render_text(report: dict[str, Any]) -> str:
     return "\n".join(out).rstrip() + "\n"
 
 
+def _promotion_rule(cfg: dict[str, Any]) -> str:
+    """How a refit must beat the active calibrator, when it is not the default rule."""
+    margin = cfg.get("min_improvement") or 0.0
+    confidence = cfg.get("improvement_confidence")
+    if confidence is None and margin == 0.0:
+        return ""
+    rule = f"; a new calibrator must improve held-out log loss by more than {margin:g}"
+    if confidence is not None:
+        rule += f" with {round(confidence * 100, 4):g}% confidence (paired)"
+    return rule
+
+
 def render_markdown(report: dict[str, Any]) -> str:
     cfg = report["config"]
     out = [
@@ -358,8 +372,8 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"reviewer accuracy {cfg['reviewer_accuracy']:.0%}, "
         f"{cfg['outcome_rate']:.0%} of auto decisions get their true outcome after "
         f"{cfg['outcome_delay_days']:g} days, refit and refresh every "
-        f"{cfg['refit_every_days']} days. All error rates are measured against the "
-        "simulation's ground truth.",
+        f"{cfg['refit_every_days']} days{_promotion_rule(cfg)}. All error rates are measured "
+        "against the simulation's ground truth.",
         "",
     ]
     for q in report["questions"]:

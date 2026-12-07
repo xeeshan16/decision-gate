@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.exc import IntegrityError
@@ -24,7 +25,13 @@ from decision_gate.db import make_engine, make_sessionmaker
 from decision_gate.db.models import CalibratorRecord, DecisionRecord, OutcomeRecord
 from decision_gate.db.repository import CalibratorRepository, LabeledRow, OutcomeRepository
 from decision_gate.questions import QuestionCatalog
-from decision_gate.refit import RefitJob, calibration_data, candidate_methods
+from decision_gate.refit import (
+    RefitJob,
+    _not_cleared,
+    calibration_data,
+    candidate_methods,
+    compare_with_incumbent,
+)
 
 runner = CliRunner()
 BASE = datetime(2026, 10, 1, tzinfo=UTC)
@@ -165,6 +172,133 @@ class TestCalibrationData:
             candidate_methods("temperature", big)
 
 
+def platt(a: float, b: float = 0.0, question: str = "refund.eligible") -> CalibratorRecord:
+    """An active Platt calibrator with given parameters (``a=1, b=0`` is the identity)."""
+    return CalibratorRecord(
+        question_id=question,
+        question_version=1,
+        method="platt",
+        params={"a": a, "b": b},
+        status="active",
+        reason="test",
+        train_count=0,
+        holdout_count=0,
+        evaluation={},
+    )
+
+
+def add_active(database_url: str, record: CalibratorRecord) -> None:
+    async def work(_: RefitJob, calibrators: CalibratorRepository) -> None:
+        await calibrators.add(record)
+
+    run(with_repos(database_url, work))
+
+
+class TestCompareWithIncumbent:
+    correct = np.array([1.0, 1.0, 0.0, 1.0])
+
+    def test_identical_predictions_do_not_clear(self) -> None:
+        p = np.array([0.9, 0.8, 0.3, 0.7])
+        plain = compare_with_incumbent(p, p, self.correct)
+        assert (plain.mean_improvement, plain.brier_improvement, plain.std_error) == (0, 0, 0)
+        assert plain.lower_bound is None
+        assert not plain.cleared
+        tested = compare_with_incumbent(p, p, self.correct, confidence=0.95)
+        assert (tested.lower_bound, tested.cleared) == (0.0, False)
+
+    def test_a_uniform_gain_clears_any_confidence_but_not_a_larger_margin(self) -> None:
+        # The candidate is better by the same amount on every decision: no spread at all.
+        candidate = np.full(4, 0.9)
+        incumbent = np.full(4, 0.8)
+        correct = np.ones(4)
+        gain = float(np.log(0.9) - np.log(0.8))
+        c = compare_with_incumbent(candidate, incumbent, correct, confidence=0.999)
+        assert c.mean_improvement == pytest.approx(gain)
+        assert c.lower_bound == pytest.approx(gain)
+        assert c.std_error == pytest.approx(0.0)
+        assert c.cleared
+        assert c.basis == c.lower_bound
+        short = compare_with_incumbent(
+            candidate, incumbent, correct, confidence=0.999, min_improvement=0.2
+        )
+        assert not short.cleared
+
+    def test_a_noisy_gain_clears_the_mean_but_not_the_bound(self) -> None:
+        # Large gains and losses that nearly cancel: positive on average, not significant.
+        candidate = np.array([0.99, 0.01, 0.99, 0.6])
+        incumbent = np.array([0.6, 0.4, 0.6, 0.99])
+        correct = np.array([1.0, 0.0, 1.0, 1.0])
+        plain = compare_with_incumbent(candidate, incumbent, correct)
+        assert plain.mean_improvement > 0
+        assert plain.cleared
+        assert plain.basis == plain.mean_improvement
+        tested = compare_with_incumbent(candidate, incumbent, correct, confidence=0.95)
+        assert tested.lower_bound is not None
+        assert tested.lower_bound < 0 < tested.mean_improvement
+        assert not tested.cleared
+        margin = compare_with_incumbent(candidate, incumbent, correct, min_improvement=1.0)
+        assert not margin.cleared
+
+    def test_brier_breaks_exact_log_loss_ties_only_under_the_plain_rule(self) -> None:
+        # 0.8 * 0.8 == (0.64 / 0.9) * 0.9: the same log loss, but a lower Brier score.
+        even = np.array([0.8, 0.8])
+        uneven = np.array([0.64 / 0.9, 0.9])
+        correct = np.ones(2)
+        tie = compare_with_incumbent(even, uneven, correct)
+        assert tie.mean_improvement == pytest.approx(0.0, abs=1e-12)
+        assert tie.brier_improvement > 0
+        assert tie.cleared
+        assert not compare_with_incumbent(uneven, even, correct).cleared
+        # With a bound, a tie is just no improvement.
+        assert not compare_with_incumbent(even, uneven, correct, confidence=0.9).cleared
+
+    def test_one_decision_cannot_be_bounded(self) -> None:
+        one = compare_with_incumbent(np.array([0.9]), np.array([0.6]), np.array([1.0]))
+        assert one.std_error is None
+        assert one.cleared  # the plain rule needs no spread
+        bounded = compare_with_incumbent(
+            np.array([0.9]), np.array([0.6]), np.array([1.0]), confidence=0.9
+        )
+        assert bounded.lower_bound == -np.inf
+        assert not bounded.cleared
+        reason = _not_cleared("platt", 0.1, "active v1 (platt) 0.5000", bounded)
+        assert "1 held-out decision is too few to bound the improvement" in reason
+
+    def test_a_stale_incumbent_waives_the_rule(self) -> None:
+        candidate = np.array([0.99, 0.01, 0.99, 0.6])
+        incumbent = np.array([0.6, 0.4, 0.6, 0.99])
+        correct = np.array([1.0, 0.0, 1.0, 1.0])
+        waived = compare_with_incumbent(
+            candidate,
+            incumbent,
+            correct,
+            confidence=0.95,
+            min_improvement=0.5,
+            incumbent_beats_raw=False,
+        )
+        assert waived.waived
+        assert waived.cleared
+        worse = compare_with_incumbent(
+            incumbent, candidate, correct, confidence=0.95, incumbent_beats_raw=False
+        )
+        assert worse.waived
+        assert not worse.cleared
+        # Without a margin or a confidence there is nothing to waive.
+        plain = compare_with_incumbent(candidate, incumbent, correct, incumbent_beats_raw=False)
+        assert not plain.waived
+        assert plain.as_dict() == {
+            "n": 4,
+            "mean_improvement": plain.mean_improvement,
+            "brier_improvement": plain.brier_improvement,
+            "std_error": plain.std_error,
+            "confidence": None,
+            "lower_bound": None,
+            "min_improvement": 0.0,
+            "waived": False,
+            "cleared": True,
+        }
+
+
 class TestRefitJob:
     def test_too_few_labels_is_skipped_without_a_record(
         self, database_url: str, example_catalog: QuestionCatalog
@@ -206,6 +340,10 @@ class TestRefitJob:
         assert set(ev["candidates"]) == {"platt", "isotonic", "temperature"}
         assert ev["split"] == "chronological"
         assert ev["incumbent"] is None
+        assert ev["comparison"]["against"] == "raw"
+        assert ev["comparison"]["mean_improvement"] == pytest.approx(
+            ev["raw"]["log_loss"] - ev["calibrated"]["log_loss"]
+        )
         assert ev["calibrated"] == ev["candidates"][record.method]
         # The overconfident fake loses log loss and ECE once calibrated.
         assert ev["calibrated"]["log_loss"] < ev["raw"]["log_loss"]
@@ -323,6 +461,8 @@ class TestRefitJob:
         incumbent = result.record.evaluation["incumbent"]
         assert incumbent["method"] == "temperature"
         assert "distribution" in incumbent["error"]
+        # It cannot be compared, so the raw scores stand in for it.
+        assert result.record.evaluation["comparison"]["against"] == "raw"
         assert result.record.version == 2
 
     def test_a_fit_that_beats_the_active_one_replaces_it(
@@ -351,6 +491,96 @@ class TestRefitJob:
         assert result.outcome == "activated"
         assert ", active v1 " in result.reason
         assert [(r.version, r.status) for r in stored] == [(2, "active"), (1, "retired")]
+
+    def test_the_promotion_rule_against_the_active_calibrator(
+        self, database_url: str, example_catalog: QuestionCatalog
+    ) -> None:
+        # 300 overconfident decisions (90 held out); the fitted Platt slope is far below 1.
+        seed_fake(database_url, example_catalog, "refund.eligible", 300)
+        question: Any = ("refund.eligible", 1)
+
+        async def work(job: RefitJob, calibrators: CalibratorRepository) -> Any:
+            out: dict[str, Any] = {}
+            # Close to the fitted slope: a small gain that is not significant on 90.
+            await calibrators.add(platt(0.6))
+            out["plain"] = await job.refit(*question, method="platt", activate=False)
+            out["tested"] = await job.refit(*question, method="platt", improvement_confidence=0.95)
+            out["margin"] = await job.refit(*question, method="platt", min_improvement=0.02)
+            out["kept"] = await calibrators.active(*question)
+            # Barely calibrating: the fitted slope gains clearly.
+            await calibrators.add(platt(0.95))
+            out["clear"] = await job.refit(
+                *question, method="platt", improvement_confidence=0.9, activate=False
+            )
+            # More overconfident than the raw scores: worse than no calibrator at all.
+            await calibrators.add(platt(1.5))
+            out["stale"] = await job.refit(
+                *question, method="platt", improvement_confidence=0.95, min_improvement=0.5
+            )
+            return out
+
+        out = run(with_repos(database_url, work))
+        plain = out["plain"]
+        assert plain.outcome == "candidate"
+        incumbent_ll = plain.record.evaluation["incumbent"]["log_loss"]
+        assert plain.reason.endswith(f"active v1 {incumbent_ll:.4f}")
+        comparison = plain.record.evaluation["comparison"]
+        assert comparison["against"] == "active"
+        assert comparison["n"] == 90
+        assert comparison["confidence"] is None
+        assert comparison["lower_bound"] is None
+        assert comparison["mean_improvement"] == pytest.approx(
+            plain.record.evaluation["incumbent"]["log_loss"]
+            - plain.record.evaluation["calibrated"]["log_loss"]
+        )
+        assert 0 < comparison["mean_improvement"] < 0.02
+        assert comparison["std_error"] > 0
+        assert comparison["cleared"]
+
+        tested = out["tested"]
+        assert tested.outcome == "rejected"
+        assert "improves on active v1 (platt)" in tested.reason
+        assert "but its 95% lower bound -0.0" in tested.reason
+        assert "does not clear the minimum improvement 0" in tested.reason
+        bound = tested.record.evaluation["comparison"]
+        assert bound["lower_bound"] < 0 < bound["mean_improvement"]
+        assert (bound["confidence"], bound["cleared"], bound["waived"]) == (0.95, False, False)
+
+        margin = out["margin"]
+        assert margin.outcome == "rejected"
+        assert "not more than the minimum improvement 0.02" in margin.reason
+        assert out["kept"].params == {"a": 0.6, "b": 0.0}
+
+        clear = out["clear"]
+        assert clear.outcome == "candidate", clear.reason
+        assert "90% lower bound 0.0" in clear.reason
+        assert clear.record.evaluation["comparison"]["lower_bound"] > 0
+
+        stale = out["stale"]
+        assert stale.outcome == "activated", stale.reason
+        assert "no longer beats raw: no minimum improvement" in stale.reason
+        assert stale.record.evaluation["comparison"]["waived"]
+
+    def test_a_first_fit_must_clear_the_raw_scores_by_the_margin(
+        self, database_url: str, example_catalog: QuestionCatalog
+    ) -> None:
+        seed_fake(database_url, example_catalog, "refund.eligible", 300)
+
+        async def work(job: RefitJob, calibrators: CalibratorRepository) -> Any:
+            short = await job.refit("refund.eligible", 1, method="platt", min_improvement=0.5)
+            tested = await job.refit("refund.eligible", 1, improvement_confidence=0.95)
+            return short, tested, await calibrators.active("refund.eligible", 1)
+
+        short, tested, active = run(with_repos(database_url, work))
+        assert short.outcome == "rejected"
+        assert "improves on raw 0." in short.reason
+        assert short.reason.endswith("not more than the minimum improvement 0.5")
+        assert short.record.evaluation["comparison"]["against"] == "raw"
+        # The overconfident fake gains a lot from calibration: significant on 90 decisions.
+        assert tested.outcome == "activated", tested.reason
+        assert ", 95% lower bound 0." in tested.reason
+        assert active is not None
+        assert active.id == tested.record.id
 
     def test_refit_all_and_window(
         self, database_url: str, example_catalog: QuestionCatalog
@@ -390,6 +620,10 @@ class TestRefitJob:
             ({"holdout": 0.0}, "holdout"),
             ({"holdout": 1.0}, "holdout"),
             ({"min_count": 1}, "min_count"),
+            ({"min_improvement": -0.1}, "min_improvement"),
+            ({"min_improvement": float("nan")}, "min_improvement"),
+            ({"improvement_confidence": 1.0}, "improvement_confidence"),
+            ({"improvement_confidence": 0.0}, "improvement_confidence"),
         ],
     )
     def test_bad_options(self, sqlite_url: str, options: dict[str, Any], message: str) -> None:
@@ -509,6 +743,21 @@ class TestApi:
         assert activated.json()["status"] == "active"
         assert activated.json()["activated_at"] is not None
 
+    def test_promotion_options(
+        self, client: TestClient, database_url: str, example_catalog: QuestionCatalog
+    ) -> None:
+        seed_fake(database_url, example_catalog, "refund.eligible", 300)
+        add_active(database_url, platt(0.6))
+        payload = {"question": "refund.eligible", "method": "platt"}
+        tested = client.post(
+            "/v1/calibrators/refit", json={**payload, "improvement_confidence": 0.95}
+        ).json()
+        assert tested["outcome"] == "rejected"
+        assert tested["calibrator"]["evaluation"]["comparison"]["confidence"] == 0.95
+        plain = client.post("/v1/calibrators/refit", json=payload).json()
+        assert plain["outcome"] == "activated"
+        assert plain["calibrator"]["evaluation"]["comparison"]["cleared"]
+
     def test_skipped_and_errors(
         self, client: TestClient, database_url: str, example_catalog: QuestionCatalog
     ) -> None:
@@ -528,7 +777,12 @@ class TestApi:
         )
         assert bad.status_code == 422
         assert "temperature scaling needs" in bad.json()["detail"]
-        for payload in ({"question": "q", "holdout": 1}, {"question": "q", "method": "beta"}):
+        for payload in (
+            {"question": "q", "holdout": 1},
+            {"question": "q", "method": "beta"},
+            {"question": "q", "improvement_confidence": 1},
+            {"question": "q", "min_improvement": -0.1},
+        ):
             assert client.post("/v1/calibrators/refit", json=payload).status_code == 422
         unknown = uuid.uuid4()
         assert client.get(f"/v1/calibrators/{unknown}").status_code == 404
@@ -598,6 +852,22 @@ class TestCli:
             ],
         )
         assert "skipped" in skipped.output
+
+    def test_promotion_options(self, database_url: str, example_catalog: QuestionCatalog) -> None:
+        seed_fake(database_url, example_catalog, "refund.eligible", 300)
+        add_active(database_url, platt(0.6))
+        base = ["calibrators", "refit", "--all", "--method", "platt", "--url", database_url]
+        tested = runner.invoke(cli, [*base, "--improvement-confidence", "0.95"])
+        assert tested.exit_code == 0, tested.output
+        assert "rejected" in tested.output
+        assert "95% lower bound" in tested.output
+        margin = runner.invoke(cli, [*base, "--min-improvement", "0.02", "--json"])
+        [only] = json.loads(margin.output)["results"]
+        assert only["outcome"] == "rejected"
+        comparison = only["calibrator"]["evaluation"]["comparison"]
+        assert (comparison["min_improvement"], comparison["confidence"]) == (0.02, None)
+        plain = runner.invoke(cli, [*base, "--json"])
+        assert json.loads(plain.output)["results"][0]["outcome"] == "activated"
 
     def test_errors(self, sqlite_url: str, example_catalog: QuestionCatalog) -> None:
         base = ["calibrators", "refit", "--url", sqlite_url]

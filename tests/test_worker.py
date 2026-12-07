@@ -315,6 +315,13 @@ def test_worker_cli_runs_one_pass(sqlite_url: str, example_catalog: QuestionCata
     assert statuses["refit", "refund.eligible@v1"] == "activated"
     assert statuses["routing", "ticket.handling_minutes@v1"] == "refreshed"
 
+    # Same data again: an identical fit never clears the active one, with or without a test.
+    again = _cli(sqlite_url, "--min-count", "50", "--improvement-confidence", "0.95")
+    assert again.exit_code == 0, again.output
+    steps = json.loads(again.output.strip().splitlines()[-1])["steps"]
+    [refit] = [s for s in steps if (s["step"], s["question"]) == ("refit", "refund.eligible@v1")]
+    assert refit["status"] == "rejected"
+
 
 @pytest.mark.parametrize(("make", "code"), [("error", 1), ("drift", 3)])
 def test_worker_cli_exit_codes(

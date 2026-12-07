@@ -25,6 +25,7 @@ cannot see: the auto tier's real error rate, day by day.
 from __future__ import annotations
 
 import asyncio
+import math
 import tempfile
 import uuid
 from collections.abc import Callable, Sequence
@@ -50,7 +51,11 @@ from decision_gate.db.repository import (
 )
 from decision_gate.drift_monitor import DriftMonitor
 from decision_gate.questions import Answer, ChoiceQuestion, QuestionCatalog
-from decision_gate.refit import RefitJob
+from decision_gate.refit import (
+    DEFAULT_IMPROVEMENT_CONFIDENCE,
+    DEFAULT_MIN_IMPROVEMENT,
+    RefitJob,
+)
 from decision_gate.reviews import ReviewService, ReviewSla
 from decision_gate.routing import Router, RoutingConfig, RoutingRefresher, parse_routing
 from decision_gate.selection import GateAnalyzer
@@ -117,6 +122,9 @@ class SimulationConfig:
     outcome_rate: float = 0.1
     outcome_delay_days: float = 3.0
     refit_every_days: int = 7
+    # Passed to every refit: the margin and paired test a new calibrator must clear.
+    min_improvement: float = DEFAULT_MIN_IMPROVEMENT
+    improvement_confidence: float | None = DEFAULT_IMPROVEMENT_CONFIDENCE
     start: datetime = DEFAULT_START
 
     def __post_init__(self) -> None:
@@ -138,6 +146,10 @@ class SimulationConfig:
             raise ValueError("outcome_delay_days cannot be negative")
         if self.refit_every_days < 0:
             raise ValueError("refit_every_days cannot be negative")
+        if not (math.isfinite(self.min_improvement) and self.min_improvement >= 0):
+            raise ValueError("min_improvement cannot be negative")
+        if self.improvement_confidence is not None and not 0 < self.improvement_confidence < 1:
+            raise ValueError("improvement_confidence must be strictly between 0 and 1")
         if self.start.tzinfo is None:
             raise ValueError("start must be timezone-aware")
 
@@ -450,7 +462,12 @@ class Simulation:
     ) -> None:
         for question in self.catalog.questions:
             run = runs[question.id]
-            result = await refit.refit(question.id, question.version)
+            result = await refit.refit(
+                question.id,
+                question.version,
+                min_improvement=self.config.min_improvement,
+                improvement_confidence=self.config.improvement_confidence,
+            )
             run.events.append(
                 Event(
                     day,

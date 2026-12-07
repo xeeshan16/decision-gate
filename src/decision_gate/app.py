@@ -44,7 +44,9 @@ from decision_gate.metrics import BinStrategy, ReliabilityBin
 from decision_gate.questions import Answer, QuestionCatalog
 from decision_gate.refit import (
     DEFAULT_HOLDOUT,
+    DEFAULT_IMPROVEMENT_CONFIDENCE,
     DEFAULT_MIN_COUNT,
+    DEFAULT_MIN_IMPROVEMENT,
     MethodChoice,
     RefitJob,
     RefitOutcome,
@@ -316,6 +318,21 @@ class RefitIn(BaseModel):
     until: datetime | None = None
     activate: bool = Field(
         default=True, description="Activate the new fit if it beats raw and the active one."
+    )
+    min_improvement: float = Field(
+        default=DEFAULT_MIN_IMPROVEMENT,
+        ge=0,
+        le=1,
+        description="Held-out log loss (nats per decision) a new fit must gain over the "
+        "active calibrator before it replaces it.",
+    )
+    improvement_confidence: float | None = Field(
+        default=DEFAULT_IMPROVEMENT_CONFIDENCE,
+        gt=0,
+        lt=1,
+        description="One-sided confidence for the paired improvement over the active "
+        "calibrator (e.g. 0.95). Null, the default, compares the plain mean improvement "
+        "with min_improvement.",
     )
 
 
@@ -742,7 +759,10 @@ def create_app(
 
         The newest ``holdout`` fraction of labeled decisions is held out. The best method
         by held-out log loss is stored as a new version; it is activated only if it beats
-        both the raw confidences and the active calibrator on that held-out data.
+        the raw confidences and clears the active calibrator on that held-out data: its
+        paired log-loss improvement (or, with ``improvement_confidence``, that
+        improvement's lower confidence bound) must exceed ``min_improvement``. Both are
+        waived when the active calibrator no longer beats raw.
         """
         version = request.version
         if version is None:
@@ -760,6 +780,8 @@ def create_app(
                 since=request.since,
                 until=request.until,
                 activate=request.activate,
+                min_improvement=request.min_improvement,
+                improvement_confidence=request.improvement_confidence,
             )
         except CalibrationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
