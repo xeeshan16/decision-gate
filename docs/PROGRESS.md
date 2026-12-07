@@ -940,3 +940,54 @@ check that re-selects (`reselected`, alert sent, hold cleared), a `not_tightened
 the re-selected rule, then a tier suspended before a refit that stays suspended. Full suite
 on PostgreSQL 16: 790 passed, 2 skipped (the stack e2e test and one SQLite-only skip),
 100% line and branch coverage; ruff and strict mypy clean.
+
+## Maintenance (2026-12-07): a minimum improvement margin and paired test for refits
+
+The first "What I'd do next" item. A new calibrator was promoted whenever its held-out log
+loss was lower than the active one's, however small the gain. That is now configurable,
+and the item is replaced by the more precise gap this work uncovered.
+
+**What changed**
+
+- Every refit stores a paired comparison with the incumbent in `evaluation.comparison`:
+  the active calibrator, or the raw scores when none is active (or the active one cannot
+  be scored). It holds the mean per-decision log-loss improvement, its standard error, the
+  Brier improvement, and whether the candidate cleared the rule.
+- Two opt-in options, on `RefitJob.refit`, `POST /v1/calibrators/refit`,
+  `dgate calibrators refit`, `dgate worker` and `dgate simulate run`:
+  `min_improvement` (nats per decision) and `improvement_confidence` (a one-sided
+  normal-theory lower bound on the paired mean must clear the margin). Both are waived
+  when the active calibrator no longer beats the raw scores, since keeping it would be
+  worse than no calibrator. Rejections say why: "improves on active v1 (platt) 0.5399 by
+  0.0127, but its 95% lower bound -0.0091 does not clear the minimum improvement 0".
+- `metrics.log_losses` returns per-decision log loss (`log_loss` is its mean).
+- The simulator records the rule in its config and states it in the report header when
+  it is not the default.
+
+**Why the defaults keep the old rule.** I first made the paired test (95%) the default and
+reran the seed-7 simulation. `refund.eligible` lost one activation during drift (day 49,
+gain 0.0036, bound -0.0003). `ticket.queue` kept its Platt calibrator on day 28 instead of
+an isotonic fit that was 0.0020 nats better (bound -0.0027), and its auto tier then
+automated more and erred more in days 29-35: 71/1133 = 6.3% (95% CI 4.9%-7.8%) against
+41/766 = 5.4% (3.9%-7.2%) before, with a 5% budget. Overall steady phase: 80.5% automated
+at 5.8% (4.8%-6.8%) instead of 67.4% at 5.3% (4.3%-6.4%). The intervals overlap, so this
+is not proof of harm, but there is no evidence of a benefit either, and the mechanism is
+plausible: log loss averages over every score, while routing depends on the scores near
+the threshold. So the default stays "strictly better" (Brier still breaks exact ties), the
+stricter rule is opt-in, and `dgate simulate run --improvement-confidence 0.95` reproduces
+the comparison. The new "What I'd do next" item is to compare candidates on the precision
+and coverage they would give at a selected threshold.
+
+**Checks**
+
+- With the defaults, the seed-7 report and all six committed diagrams regenerate byte for
+  byte, and the README's short simulation prints the same lines.
+- The GUIDE's new console example is real output from a 300-decision SQLite database.
+
+**Tests:** unit tests for the paired comparison (identical predictions, a uniform gain
+with zero spread, a noisy gain that clears the mean but not the bound, the Brier tie-break,
+a single held-out decision, the waiver); refit job tests on SQLite and PostgreSQL 16 for
+each rule against an active calibrator and against the raw scores, the stored comparison
+and the reasons; the HTTP and CLI options and validation; the worker flag; and the
+simulator passing the rule to every refit and printing it. Full suite on PostgreSQL 16: 812
+passed, 2 skipped, 100% line and branch coverage; ruff and strict mypy clean.

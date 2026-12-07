@@ -73,9 +73,44 @@ A calibrator maps `c` to a probability that can be trusted. Three are implemente
 **Evaluation is chronological and held out.** The refit job sorts labeled decisions by
 decision time, fits on the oldest 70% and scores on the newest 30%. A random split would
 leak future traffic into training and flatter every method. A new fit is activated only
-if its held-out log loss beats both the raw confidences and the currently active
-calibrator (Brier breaks exact ties). The registry keeps every fit, so a bad activation can
-be rolled back.
+if its held-out log loss beats both the raw confidences and the incumbent: the currently
+active calibrator, or the raw confidences when none is active (Brier breaks exact ties).
+The registry keeps every fit, so a bad activation can be rolled back.
+
+**The paired comparison with the incumbent.** Every fit stores a paired comparison
+(`evaluation.comparison`): on each held-out decision `i`, `d_i = loss_incumbent(i) -
+loss_candidate(i)`, the difference in per-decision log loss. Its mean is the improvement
+in held-out log loss; its standard error is `sd(d) / sqrt(n)`. Pairing matters: most of
+the decision-to-decision variation in log loss (hard items are expensive for every
+calibrator) is shared and cancels, so the comparison is far more sensitive than comparing
+two separately estimated means.
+
+Two opt-in knobs turn the comparison into a stricter promotion rule, to avoid replacing a
+calibrator for a negligible gain (every activation moves the scores the routing thresholds
+were selected on):
+
+- `min_improvement` (nats per decision): the improvement must exceed this margin.
+- `improvement_confidence` (e.g. 0.95): the one-sided lower confidence bound
+  `mean(d) - z * sd(d) / sqrt(n)` must exceed the margin, instead of the mean itself. The
+  bound is a normal approximation to the mean, reasonable for the hundreds of held-out
+  decisions a refit normally has; with one held-out decision there is no spread and
+  nothing can be promoted.
+
+Both are waived when the active calibrator no longer beats the raw confidences on the
+held-out data: it has no gain left to protect, and keeping it would be worse than no
+calibrator at all.
+
+**Why they are off by default.** Log loss averages over every score, while routing depends
+on how well the calibrator ranks and scales the few scores near the auto threshold. In the
+seed-7 simulation, `--improvement-confidence 0.95` kept `ticket.queue`'s Platt calibrator
+on day 28 instead of an isotonic fit that improved held-out log loss by only 0.0020 nats
+(95% lower bound -0.0027). That is the rule doing its job by its own measure, but the auto
+tier under the kept calibrator then automated more and erred more in days 29-35: 71/1133
+= 6.3% (95% CI 4.9%-7.8%) against 41/766 = 5.4% (3.9%-7.2%) in the default run, with a 5%
+budget. One seed and overlapping intervals are not proof of harm, but they are no evidence
+of a benefit either, so the default stays "strictly better" and the stricter rule is there
+for teams whose refits churn on noise. `dgate simulate run --improvement-confidence 0.95`
+reproduces the comparison.
 
 A diagram drawn with `dgate calibration diagram` scores the active calibrator on *all*
 labels, including the ones it was fitted on, so it looks better than the held-out numbers;

@@ -107,7 +107,8 @@ The loop closes in the background:
    dead-letter topic), and every review resolution is recorded as an outcome in the same
    transaction. A label is written once; a conflicting one is a `409`.
 2. **Refit**: Platt, isotonic and temperature calibrators are fitted per question version
-   and a new one is activated only if it beats the active one on held-out decisions.
+   and a new one is activated only if it beats the active one on held-out decisions
+   (optionally by a margin, with a paired test on per-decision log loss).
 3. **Routing refresh**: thresholds are selected with a fixed-sequence test on
    Clopper-Pearson (or Wilson) bounds, so the auto tier's precision meets the target with
    the configured confidence. A rule records the policy and calibrator it was selected
@@ -366,10 +367,12 @@ CI runs on every push:
 
 ## What I'd do next
 
-- **A minimum improvement margin for refits.** A calibrator is promoted when it is
-  strictly better on held-out log loss, so a negligible gain still makes the routing rule
-  stale and sends traffic to people until the next refresh. A margin, or a paired test,
-  would avoid needless churn.
+- **Promote calibrators on the routing tail, not only on log loss.** The refit job's
+  paired test and margin are opt-in because, in the seed-7 run, the test kept a calibrator
+  whose auto tier then erred more: log loss averages over every score, while routing lives
+  near the threshold. Comparing candidates on the precision and coverage they would give
+  at a selected threshold (on held-out labels) would make the promotion rule match what
+  it protects.
 - **A reviewer UI.** The queue has a complete API (claim, release, resolve, stats) but no
   front end; a small page per question with the answer set highlighted would make it
   usable by a support team.

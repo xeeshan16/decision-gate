@@ -191,6 +191,22 @@ version:
    otherwise it is stored as `rejected` with the reason (or `candidate` with
    `activate=false`). Fewer than `min_count` labels (default 100) stores nothing.
 
+Every fit also stores a **paired comparison** with the incumbent (the active calibrator,
+or the raw confidences when none is active) in `evaluation.comparison`: the mean
+per-decision improvement in held-out log loss, its standard error, and the Brier
+improvement. Two opt-in options make promotion stricter, to avoid replacing a calibrator
+for a gain that is noise:
+
+- `min_improvement`: the improvement must exceed this many nats per decision;
+- `improvement_confidence` (e.g. 0.95): the one-sided lower confidence bound of the
+  improvement must exceed `min_improvement`, not just the mean.
+
+Both are waived when the active calibrator no longer beats the raw confidences on the
+held-out decisions. They are off by default: in the seed-7 simulation the paired test kept
+a calibrator whose auto tier then erred more, because log loss is a global measure and
+routing depends on the scores near the threshold
+([STATISTICS.md, section 3](STATISTICS.md#3-calibrators-and-honest-evaluation)).
+
 The stored calibrator is the one fitted on the training split, so its recorded held-out
 numbers describe exactly the model that runs. A partial unique index allows only one
 active calibrator per question version, and `POST /v1/calibrators/{id}/activate` rolls
@@ -218,9 +234,22 @@ The fitted temperature for `ticket.queue` is 2.15, close to the fake's built-in
 overconfidence of 2 (for the fake's distributions, overconfidence `k` in log-odds is
 exactly temperature `k`). Held-out ECE drops from 0.225 to 0.043. The score question shows
 the honest flip side: on these 300 held-out decisions Platt scaling barely beats the raw
-scores (0.4466 against 0.4476) and is still promoted, because the rule is "strictly
-better". A minimum improvement margin is not implemented; it is on the
-[next steps](../README.md#what-id-do-next) list.
+scores (0.4466 against 0.4476) and is still promoted, because the default rule is
+"strictly better". With `--min-improvement 0.005` the fit, about 0.001 nats better, would
+have been rejected and routing would have stayed on the raw scores.
+
+Here is the paired test against an active calibrator, on a smaller database: 300 labeled
+`refund.eligible` decisions from the same overconfident fake (90 held out), with a
+hand-made active Platt calibrator of slope 0.6 that already removes most of the
+overconfidence. The new fit is better by 0.0127 nats per decision, which 90 decisions
+cannot tell apart from noise; without the test it is activated:
+
+```console
+$ uv run dgate calibrators refit refund.eligible --method platt --improvement-confidence 0.95
+refund.eligible@v1           rejected   n=300    platt held-out log loss 0.5272 improves on active v1 (platt) 0.5399 by 0.0127, but its 95% lower bound -0.0091 does not clear the minimum improvement 0  [v2 d1155ecf-7b62-4431-b593-194f74d44ff8]
+$ uv run dgate calibrators refit refund.eligible --method platt
+refund.eligible@v1           activated  n=300    platt held-out log loss 0.5272 beats raw 0.6297, active v1 0.5399  [v3 43e21d85-8818-4617-8621-c5d61cd432f1]
+```
 
 `dgate fake-calibrate` runs the same comparison without a database, on fresh fake
 decisions (5,000 per question, 30% held out):
@@ -243,7 +272,9 @@ ticket.handling_minutes@v1       raw            0.114   0.191   0.6174
 
 Refit options: `question`, `version` (default: latest in the catalog), `method` (`auto`,
 `platt`, `isotonic`, `temperature`), `holdout` (fraction, default 0.3), `min_count`
-(default 100), `since`/`until` (decision time) and `activate` (default true). The CLI adds
+(default 100), `since`/`until` (decision time), `activate` (default true),
+`min_improvement` (nats, default 0) and `improvement_confidence` (default none; `0` turns
+it off on the CLI). The CLI adds
 `--all` to refit every question version that has labels, which is what a scheduled job
 runs. Hand-worked fixtures, optimality checks and recovery of known distortions are in
 [tests/test_calibrators.py](../tests/test_calibrators.py). `/v1/decide` applies the active calibrator
@@ -931,7 +962,8 @@ What it shows:
 
 Options: `--dataset/-d` (repeatable), `--per-day`, `--history-days`, `--steady-days`,
 `--drift-days`, `--seed`, `--overconfidence`, `--reviewer-accuracy`, `--outcome-rate`,
-`--outcome-delay-days`, `--refit-every`, `--routing` (defaults to the example policies),
+`--outcome-delay-days`, `--refit-every`, `--min-improvement` and `--improvement-confidence`
+(the refit promotion rule), `--routing` (defaults to the example policies),
 `--database-url` (must hold no decisions for the simulated questions; afterwards `dgate
 serve` against it shows the whole history), `--markdown` and `--json`.
 `dgate simulate export refund -n 1000 [--drifted]` prints items as JSON lines (input,
@@ -1015,7 +1047,9 @@ Refits, routing refreshes and drift checks can each be run by hand (CLI or HTTP)
 production they have to happen on their own and in the right order. `dgate worker` runs a
 pass every `--interval` seconds:
 
-1. **refit** every question version (a fit is activated only if it wins on held-out data);
+1. **refit** every question version (a fit is activated only if it wins on held-out data;
+   `--min-improvement` and `--improvement-confidence` make that stricter, as for
+   `dgate calibrators refit`);
 2. **refresh routing** for every routed question, so thresholds are selected on the newest
    calibrator;
 3. **check drift** for every monitored question, last, so a tightening lands on the rule
