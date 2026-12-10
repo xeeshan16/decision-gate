@@ -217,6 +217,39 @@ def sample_unit(decision_id: uuid.UUID) -> float:
 class RefreshResult:
     question_key: str
     rule: RoutingRuleRecord
+    unchanged: bool = False
+    """The refresh selected exactly the active rule again, so nothing new was stored and
+    ``rule`` is the active one."""
+
+
+# Every field of a rule that describes what was selected and why. Two rules that agree on
+# all of them differ only in their id and creation time.
+_RULE_CONTENT = (
+    "policy_fingerprint",
+    "policy",
+    "calibrator_id",
+    "auto_threshold",
+    "verify_threshold",
+    "conformal",
+    "labeled",
+    "eligible",
+    "reason",
+    "evaluation",
+    "drift_check_id",
+)
+
+
+def _rule_content(rule: RoutingRuleRecord) -> str:
+    """A canonical form of a rule's content. JSON columns come back from the database as
+    plain lists and dicts (and PostgreSQL ``jsonb`` re-orders keys), so both sides go
+    through the same JSON round trip before they are compared."""
+    content = {name: getattr(rule, name) for name in _RULE_CONTENT}
+    return json.dumps(content, sort_keys=True, default=str)
+
+
+def same_rule(a: RoutingRuleRecord, b: RoutingRuleRecord) -> bool:
+    """Whether two rules select the same thresholds from the same data for the same reason."""
+    return _rule_content(a) == _rule_content(b)
 
 
 class RoutingRefresher:
@@ -249,6 +282,11 @@ class RoutingRefresher:
             raise SelectionError(f"no routing policy covers {question.id}")
         rule = await self._select(question, policy)
         await self._respect_drift(question, rule)
+        active = await self._rules.active(question.id, question.version)
+        if active is not None and same_rule(active, rule):
+            # No new labels, same calibrator, same policy: the selection is deterministic,
+            # so storing it again would only add a copy to the history every pass.
+            return RefreshResult(question_key=question.key, rule=active, unchanged=True)
         stored = await self._rules.add_active(rule)
         return RefreshResult(question_key=question.key, rule=stored)
 
@@ -666,5 +704,6 @@ __all__ = [
     "drift_hold",
     "load_routing",
     "parse_routing",
+    "same_rule",
     "sample_unit",
 ]

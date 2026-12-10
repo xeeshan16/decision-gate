@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import and_, case, func, not_, or_, select, update
+from sqlalchemy import and_, case, delete, func, not_, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -451,10 +451,34 @@ class CalibratorRepository:
         await session.flush()
 
 
+def _utc(value: datetime) -> datetime:
+    """SQLite returns naive datetimes; every stored time is UTC."""
+    return value if value.tzinfo else value.replace(tzinfo=UTC)
+
+
+@dataclass(frozen=True, slots=True)
+class RulePrune:
+    """What one retention run did (or, with ``dry_run``, would do) to a question version."""
+
+    question_id: str
+    question_version: int
+    deleted: int
+    kept_for_drift: int
+    """Old enough to delete, but named by a drift check."""
+    kept_recent: int
+    """Old enough to delete, but among the ``keep_last`` newest retired rules."""
+    dry_run: bool
+
+    @property
+    def question_key(self) -> str:
+        return f"{self.question_id}@v{self.question_version}"
+
+
 class RoutingRuleRepository:
     """Routing rules: the thresholds each question version is routed with, kept for audit."""
 
     MAX_ATTEMPTS = 5
+    PRUNE_CHUNK = 500
 
     def __init__(self, sessions: async_sessionmaker[AsyncSession]) -> None:
         self._sessions = sessions
@@ -530,6 +554,71 @@ class RoutingRuleRepository:
         raise ActivationConflictError(  # pragma: no cover - needs repeated lost races
             f"could not store a routing rule for {record.question_key} after "
             f"{self.MAX_ATTEMPTS} attempts (concurrent refreshes)"
+        )
+
+    async def prune(
+        self,
+        question_id: str,
+        question_version: int,
+        *,
+        before: datetime,
+        keep_last: int = 0,
+        dry_run: bool = False,
+    ) -> RulePrune:
+        """Delete one question version's retired rules created before ``before``.
+
+        Never deleted: the active rule, the ``keep_last`` newest retired rules whatever
+        their age, and any rule a drift check names (as the rule it installed or the one
+        it replaced), because the drift history explains routing changes through them.
+        Decisions keep their tier, calibrated score and routing reason; only their
+        ``routing_rule_id`` may then name a rule that is gone.
+        """
+        if keep_last < 0:
+            raise ValueError("keep_last must not be negative")
+        cutoff = before if before.tzinfo else before.replace(tzinfo=UTC)
+        async with self._sessions() as session:
+            retired = (
+                await session.execute(
+                    select(RoutingRuleRecord.id, RoutingRuleRecord.created_at)
+                    .where(
+                        RoutingRuleRecord.question_id == question_id,
+                        RoutingRuleRecord.question_version == question_version,
+                        RoutingRuleRecord.status == "retired",
+                    )
+                    .order_by(RoutingRuleRecord.created_at.desc(), RoutingRuleRecord.id)
+                )
+            ).all()
+            old = [
+                rule_id for rule_id, created_at in retired[keep_last:] if _utc(created_at) < cutoff
+            ]
+            kept_recent = sum(
+                1 for _, created_at in retired[:keep_last] if _utc(created_at) < cutoff
+            )
+            named = await session.execute(
+                select(DriftCheckRecord.rule_id, DriftCheckRecord.previous_rule_id).where(
+                    DriftCheckRecord.question_id == question_id,
+                    DriftCheckRecord.question_version == question_version,
+                )
+            )
+            referenced = {rule_id for row in named for rule_id in row if rule_id is not None}
+            doomed = [rule_id for rule_id in old if rule_id not in referenced]
+            if doomed and not dry_run:
+                for start in range(0, len(doomed), self.PRUNE_CHUNK):
+                    await session.execute(
+                        delete(RoutingRuleRecord).where(
+                            RoutingRuleRecord.id.in_(doomed[start : start + self.PRUNE_CHUNK]),
+                            # A rule is never re-activated, but be explicit about it.
+                            RoutingRuleRecord.status == "retired",
+                        )
+                    )
+                await session.commit()
+        return RulePrune(
+            question_id=question_id,
+            question_version=question_version,
+            deleted=len(doomed),
+            kept_for_drift=len(old) - len(doomed),
+            kept_recent=kept_recent,
+            dry_run=dry_run,
         )
 
 

@@ -1010,7 +1010,22 @@ class TestMonitor:
         old = prepare(database_url, example_catalog, config())
 
         async def work(_m: Any, refresher: Any, _r: Any, rules: Any, checks: Any) -> Any:
-            newer = (await refresher.refresh(example_catalog.get(QUESTION))).rule
+            # Another writer (a refresh on new labels) replaces the active rule meanwhile.
+            newer = await rules.add_active(
+                type(old)(
+                    id=uuid.uuid4(),
+                    question_id=QUESTION,
+                    question_version=1,
+                    policy_fingerprint=old.policy_fingerprint,
+                    policy=old.policy,
+                    calibrator_id=old.calibrator_id,
+                    auto_threshold=old.auto_threshold,
+                    labeled=old.labeled + 1,
+                    eligible=old.eligible + 1,
+                    reason="a refresh on one more label",
+                    evaluation={},
+                )
+            )
             stale = DriftCheckRecord(
                 id=uuid.uuid4(),
                 question_id=QUESTION,

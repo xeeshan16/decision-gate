@@ -32,6 +32,7 @@ from prometheus_client import (
     Histogram,
     Info,
     generate_latest,
+    start_http_server,
 )
 
 from decision_gate import __version__
@@ -42,6 +43,7 @@ if TYPE_CHECKING:  # pragma: no cover
     from opentelemetry.sdk.trace.export import SpanExporter
 
     from decision_gate.config import Settings
+    from decision_gate.worker import PassReport
 
 BackendResult = Literal["ok", "error", "timeout", "rejected", "cancelled"]
 
@@ -177,6 +179,91 @@ class Telemetry:
                     span.set_status(Status(StatusCode.ERROR))
                 self.http_requests.labels(method, route, str(status_code)).inc()
                 self.http_duration.labels(method, route).observe(time.perf_counter() - started)
+
+
+# A pass refits, refreshes and checks every question: seconds on a small catalog, minutes
+# on a large one with many labels.
+PASS_BUCKETS = (0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0)
+
+
+class WorkerTelemetry:
+    """The maintenance worker's metrics, served by ``dgate worker --metrics-port``.
+
+    Alert on ``time() - dgate_worker_last_pass_timestamp_seconds{result="completed"}``
+    across all replicas (only the one holding the lock completes passes; the others report
+    ``skipped``), on ``dgate_worker_last_pass_errors > 0`` and on
+    ``dgate_worker_drifting == 1``. The ``question`` label is the catalog key
+    (``refund.eligible@v1``), so its cardinality is the catalog's size.
+    """
+
+    def __init__(self, registry: CollectorRegistry | None = None) -> None:
+        self.registry = registry if registry is not None else CollectorRegistry()
+        r = self.registry
+        Info("dgate_build", "Build information.", registry=r).info({"version": __version__})
+        self.passes = Counter(
+            "dgate_worker_passes",
+            "Worker passes by result: completed, or skipped while another worker held the lock.",
+            ["result"],
+            registry=r,
+        )
+        self.pass_duration = Histogram(
+            "dgate_worker_pass_duration_seconds",
+            "Duration of completed passes.",
+            buckets=PASS_BUCKETS,
+            registry=r,
+        )
+        self.last_pass = Gauge(
+            "dgate_worker_last_pass_timestamp_seconds",
+            "When the last pass with this result finished (Unix time).",
+            ["result"],
+            registry=r,
+        )
+        self.last_pass_errors = Gauge(
+            "dgate_worker_last_pass_errors",
+            "Steps that failed in the last completed pass.",
+            registry=r,
+        )
+        self.steps = Counter(
+            "dgate_worker_steps",
+            "Pass steps by step (refit, routing, drift, retention), question and status.",
+            ["step", "question", "status"],
+            registry=r,
+        )
+        self.drifting = Gauge(
+            "dgate_worker_drifting",
+            "1 if the question version's last drift check found drift, 0 if it found none.",
+            ["question"],
+            registry=r,
+        )
+        self.rules_pruned = Counter(
+            "dgate_worker_routing_rules_pruned",
+            "Retired routing rules deleted by the retention step.",
+            ["question"],
+            registry=r,
+        )
+
+    def observe(self, report: PassReport) -> None:
+        """Record one pass report."""
+        result = "skipped" if report.skipped else "completed"
+        self.passes.labels(result).inc()
+        finished = report.finished_at or report.started_at
+        self.last_pass.labels(result).set(finished.timestamp())
+        if report.skipped:
+            return
+        self.pass_duration.observe(max(0.0, (finished - report.started_at).total_seconds()))
+        self.last_pass_errors.set(len(report.errors))
+        for step in report.steps:
+            self.steps.labels(step.step, step.question, step.status).inc()
+            if step.step == "drift" and step.status in ("drift", "ok"):
+                # "insufficient" says nothing either way, so the last verdict stands.
+                self.drifting.labels(step.question).set(1 if step.status == "drift" else 0)
+            if step.step == "retention" and step.count:
+                self.rules_pruned.labels(step.question).inc(step.count)
+
+    def serve(self, port: int, host: str = "127.0.0.1") -> Any:
+        """Serve ``/metrics`` from a background thread; returns the server (``shutdown()``)."""
+        server, _thread = start_http_server(port, addr=host, registry=self.registry)
+        return server
 
 
 def _route_template(request: Request) -> str:

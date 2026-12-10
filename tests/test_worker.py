@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import urllib.request
+import uuid
 from collections.abc import AsyncIterator
 from datetime import datetime, timedelta
 from typing import Any
@@ -14,20 +16,23 @@ from typer.testing import CliRunner
 
 from decision_gate.cli import app as cli
 from decision_gate.db import make_engine
+from decision_gate.db.models import RoutingRuleRecord
 from decision_gate.questions import QuestionCatalog
 from decision_gate.routing import RoutingConfig, parse_routing
+from decision_gate.telemetry import WorkerTelemetry
 from decision_gate.worker import (
     ADVISORY_LOCK_KEY,
     AdvisoryLock,
     MaintenanceWorker,
     NoLock,
     PassReport,
+    RuleRetention,
     StepResult,
     build_worker,
     pass_lock,
 )
 from tests.conftest import EXAMPLES, POSTGRES_URL
-from tests.test_refit import BASE, run, seed_fake
+from tests.test_refit import BASE, _insert, run, seed_fake
 
 runner = CliRunner()
 
@@ -127,6 +132,7 @@ class _Refresher:
 
         class _Result:
             rule = _Rule()
+            unchanged = False
 
         return _Result()
 
@@ -351,3 +357,167 @@ def test_noop_lock_always_runs() -> None:
             return got
 
     assert asyncio.run(scenario()) is True
+
+
+# --- Rule history retention --------------------------------------------------------------
+
+
+def _retired(question: str, age_days: float) -> RoutingRuleRecord:
+    return RoutingRuleRecord(
+        id=uuid.uuid4(),
+        question_id=question,
+        question_version=1,
+        status="retired",
+        policy_fingerprint="old",
+        policy={},
+        labeled=0,
+        eligible=0,
+        reason="an old rule",
+        evaluation={},
+        created_at=NOW - timedelta(days=age_days),
+    )
+
+
+def test_a_pass_can_prune_the_rule_history_last(
+    database_url: str, example_catalog: QuestionCatalog, routing: RoutingConfig
+) -> None:
+    run(_insert(database_url, [_retired("refund.eligible", d) for d in (5, 40, 50, 60)]))
+
+    report = run(
+        _pass(database_url, example_catalog, routing, retention=RuleRetention(30, keep_last=1))
+    )
+
+    assert report.errors == []
+    assert [s.step for s in report.steps][-3:] == ["retention"] * 3
+    by_key = {(s.step, s.question): s for s in report.steps}
+    pruned = by_key["retention", "refund.eligible@v1"]
+    # Retired, newest first: 5, 40, 50 and 60 days old. The refresh in this pass stored
+    # the first real rule and retired nothing. keep_last=1 keeps the 5-day-old rule (it is
+    # young anyway), and the three older than 30 days go.
+    assert (pruned.status, pruned.count) == ("pruned", 3)
+    assert pruned.detail == (
+        "deleted 3 retired rules older than 30 days (kept 0 named by drift checks, "
+        "0 among the newest 1)"
+    )
+    kept = by_key["retention", "ticket.queue@v1"]
+    assert (kept.status, kept.count) == ("kept", 0)
+    payload = report.as_dict()["steps"]
+    assert payload[-3]["count"] == 3
+    assert "count" not in payload[0]
+
+
+def test_retention_needs_the_rule_repository(
+    example_catalog: QuestionCatalog, routing: RoutingConfig
+) -> None:
+    with pytest.raises(ValueError, match="routing rule repository"):
+        _stub_worker(example_catalog, routing, retention=RuleRetention(30))
+
+
+def test_worker_cli_retention_and_unchanged_refreshes(
+    sqlite_url: str, example_catalog: QuestionCatalog
+) -> None:
+    run(_insert(sqlite_url, [_retired("ticket.queue", 400 + d) for d in range(3)]))
+
+    first = _cli(sqlite_url, "--rule-retention-days", "90", "--rule-keep-last", "1")
+    assert first.exit_code == 0, first.output
+    steps = json.loads(first.output.strip().splitlines()[-1])["steps"]
+    statuses = {(s["step"], s["question"]): s for s in steps}
+    # The three planted rules are 400+ days old; --rule-keep-last 1 keeps the newest.
+    assert statuses["retention", "ticket.queue@v1"]["count"] == 2
+
+    again = _cli(sqlite_url)
+    assert again.exit_code == 0, again.output
+    steps = json.loads(again.output.strip().splitlines()[-1])["steps"]
+    statuses = {(s["step"], s["question"]): s for s in steps}
+    # No labels arrived in between: every refresh selects exactly the active rule again.
+    assert {s["status"] for s in steps if s["step"] == "routing"} == {"unchanged"}
+    assert not any(s["step"] == "retention" for s in steps)
+
+
+def test_worker_cli_metrics_need_the_loop(sqlite_url: str) -> None:
+    result = _cli(sqlite_url, "--metrics-port", "9102")
+    assert result.exit_code == 2
+    assert "--metrics-port needs the loop" in result.output
+
+
+# --- Metrics -----------------------------------------------------------------------------
+
+
+def _sample(telemetry: WorkerTelemetry, name: str, **labels: str) -> float | None:
+    return telemetry.registry.get_sample_value(name, labels)
+
+
+def test_worker_metrics_record_passes_and_steps() -> None:
+    telemetry = WorkerTelemetry()
+    report = PassReport(started_at=NOW, finished_at=NOW + timedelta(seconds=4))
+    report.steps += [
+        StepResult("refit", "refund.eligible@v1", "activated", "x"),
+        StepResult("routing", "refund.eligible@v1", "unchanged", "x"),
+        StepResult("drift", "refund.eligible@v1", "drift", "x"),
+        StepResult("drift", "ticket.queue@v1", "ok", "x"),
+        StepResult("drift", "ticket.handling_minutes@v1", "insufficient", "x"),
+        StepResult("retention", "refund.eligible@v1", "pruned", "x", 7),
+        StepResult("retention", "ticket.queue@v1", "kept", "x", 0),
+        StepResult("refit", "ticket.queue@v1", "error", "boom"),
+    ]
+
+    telemetry.observe(report)
+
+    assert _sample(telemetry, "dgate_worker_passes_total", result="completed") == 1
+    assert _sample(telemetry, "dgate_worker_pass_duration_seconds_sum") == 4
+    assert (
+        _sample(telemetry, "dgate_worker_last_pass_timestamp_seconds", result="completed")
+        == (NOW + timedelta(seconds=4)).timestamp()
+    )
+    assert _sample(telemetry, "dgate_worker_last_pass_errors") == 1
+    assert (
+        _sample(
+            telemetry,
+            "dgate_worker_steps_total",
+            step="routing",
+            question="refund.eligible@v1",
+            status="unchanged",
+        )
+        == 1
+    )
+    assert _sample(telemetry, "dgate_worker_drifting", question="refund.eligible@v1") == 1
+    assert _sample(telemetry, "dgate_worker_drifting", question="ticket.queue@v1") == 0
+    # "insufficient" is not a verdict, so it sets nothing.
+    assert (
+        _sample(telemetry, "dgate_worker_drifting", question="ticket.handling_minutes@v1") is None
+    )
+    assert (
+        _sample(telemetry, "dgate_worker_routing_rules_pruned_total", question="refund.eligible@v1")
+        == 7
+    )
+    assert (
+        _sample(telemetry, "dgate_worker_routing_rules_pruned_total", question="ticket.queue@v1")
+        is None
+    )
+
+    # A skipped pass only counts and stamps; the last completed pass's numbers stand.
+    skipped = PassReport(started_at=NOW, skipped="another worker is running a pass")
+    telemetry.observe(skipped)
+    assert _sample(telemetry, "dgate_worker_passes_total", result="skipped") == 1
+    assert (
+        _sample(telemetry, "dgate_worker_last_pass_timestamp_seconds", result="skipped")
+        == NOW.timestamp()
+    )
+    assert _sample(telemetry, "dgate_worker_pass_duration_seconds_count") == 1
+    assert _sample(telemetry, "dgate_worker_last_pass_errors") == 1
+
+
+def test_worker_metrics_are_served_over_http() -> None:
+    telemetry = WorkerTelemetry()
+    telemetry.observe(PassReport(started_at=NOW, finished_at=NOW))
+    server = telemetry.serve(0)  # any free port, on loopback
+    try:
+        host, port = server.server_address[:2]
+        assert host == "127.0.0.1"
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=5) as response:
+            body = response.read().decode()
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert 'dgate_worker_passes_total{result="completed"} 1.0' in body
+    assert "dgate_build_info" in body

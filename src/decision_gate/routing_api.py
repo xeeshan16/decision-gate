@@ -136,10 +136,13 @@ def routing_router(
             422: {"description": "The stored decisions cannot be analysed."},
         },
     )
-    async def refresh(request: RefreshIn) -> dict[str, list[RuleOut]]:
+    async def refresh(request: RefreshIn) -> dict[str, list[Any]]:
         """Select thresholds from labeled decisions and store them as the active rules.
 
         Run it after a refit, after changing a policy, or on a schedule as labels arrive.
+        A question whose selection comes out exactly as its active rule (no new labels,
+        same calibrator and policy) keeps that rule; it is returned and listed under
+        ``unchanged``, and nothing new is stored.
         """
         if request.question is not None:
             try:
@@ -153,15 +156,18 @@ def routing_router(
         else:
             targets = [q for q in catalog.questions if routed(q)]
         stored: list[RuleOut] = []
+        unchanged: list[str] = []
         try:
             for question in targets:
                 result = await refresher.refresh(question)
                 stored.append(RuleOut.from_record(result.rule))
+                if result.unchanged:
+                    unchanged.append(question.key)
         except SelectionError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         finally:
             router.invalidate()
-        return {"rules": stored}
+        return {"rules": stored, "unchanged": unchanged}
 
     @api.get("/rules")
     async def list_rules(

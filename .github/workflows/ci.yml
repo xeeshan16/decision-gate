@@ -227,10 +227,16 @@ jobs:
           DGATE_E2E_URL: http://localhost:8080
         run: uv run pytest tests/e2e -v -p no:cacheprovider
 
-      - name: The worker ran passes and the image runs as a non-root user
+      - name: The worker ran passes, exports metrics, and the image runs as a non-root user
         run: |
           docker compose logs worker | grep -q '"errors":0'
           test "$(docker compose exec -T api id -u)" = 10001
+          curl -fsS http://localhost:9102/metrics > worker-metrics.txt
+          grep -E '^dgate_worker_passes_total\{result="completed"\} [1-9]' worker-metrics.txt
+          grep -E '^dgate_worker_last_pass_errors 0\.0$' worker-metrics.txt
+          grep -E '^dgate_worker_steps_total\{.*status="activated".*step="refit"' worker-metrics.txt
+          # With no new labels between passes, a refresh stores nothing.
+          grep -E '^dgate_worker_steps_total\{.*status="unchanged".*step="routing"' worker-metrics.txt
 
       - name: Outcomes through a real Kafka broker, with a dead-lettered bad event
         run: |

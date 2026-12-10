@@ -59,9 +59,19 @@ services:
 
   # Refit, routing refresh and drift checks on a timer. Run one replica; extra replicas
   # are safe (a PostgreSQL advisory lock lets one run each pass) but do nothing useful.
+  # Prometheus metrics on http://localhost:9102/metrics. DGATE_RULE_RETENTION_DAYS > 0
+  # deletes retired routing rules older than that at the end of each pass (0 keeps all).
   worker:
     <<: *dgate
-    command: ["sh", "-c", "exec dgate worker --interval ${DGATE_WORKER_INTERVAL_S:-300}"]
+    command:
+      - sh
+      - -c
+      - >-
+        exec dgate worker --interval ${DGATE_WORKER_INTERVAL_S:-300}
+        --metrics-port 9102 --metrics-host 0.0.0.0
+        --rule-retention-days ${DGATE_RULE_RETENTION_DAYS:-0}
+    ports:
+      - "127.0.0.1:${DGATE_WORKER_METRICS_PORT:-9102}:9102"
     healthcheck:
       disable: true
     depends_on:

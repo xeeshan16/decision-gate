@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any
 
@@ -22,6 +22,10 @@ if TYPE_CHECKING:
     from decision_gate.metrics import BinStrategy
     from decision_gate.questions import QuestionCatalog
     from decision_gate.refit import RefitResult
+
+# Retired routing rules a retention run always keeps per question version, whatever their
+# age: the last few are what you read to see how routing got where it is.
+DEFAULT_KEEP_LAST_RULES = 10
 
 app = typer.Typer(
     help="decision-gate: calibrated thresholds and human-in-the-loop routing.",
@@ -148,6 +152,29 @@ def worker(
     ] = 100,
     min_improvement: MinImprovementOption = 0.0,
     improvement_confidence: ImprovementConfidenceOption = 0.0,
+    rule_retention_days: Annotated[
+        float,
+        typer.Option(
+            min=0.0,
+            help="Delete retired routing rules older than this many days at the end of each "
+            "pass; 0 (the default) keeps every rule.",
+        ),
+    ] = 0.0,
+    rule_keep_last: Annotated[
+        int,
+        typer.Option(
+            min=0, help="With --rule-retention-days: newest retired rules always kept per question."
+        ),
+    ] = DEFAULT_KEEP_LAST_RULES,
+    metrics_port: Annotated[
+        int | None,
+        typer.Option(
+            min=1, max=65535, help="Serve Prometheus metrics on this port (not with --once)."
+        ),
+    ] = None,
+    metrics_host: Annotated[
+        str, typer.Option(help="Address the metrics server binds to.")
+    ] = "127.0.0.1",
     routing: Annotated[
         Path | None,
         typer.Option("--routing", "-r", help="Routing policies. Default: DGATE_ROUTING_FILE."),
@@ -168,13 +195,26 @@ def worker(
 
     from decision_gate.config import Settings
     from decision_gate.db import make_engine
-    from decision_gate.worker import PassReport, build_worker
+    from decision_gate.telemetry import WorkerTelemetry
+    from decision_gate.worker import PassReport, RuleRetention, build_worker
 
+    if once and metrics_port is not None:
+        typer.echo("error: --metrics-port needs the loop; a --once pass exits at once", err=True)
+        raise typer.Exit(code=2)
     config = _routing_config(routing)
     catalog = _catalog_for_ingest(questions)
     database_url = _database_url(url)
+    retention = (
+        RuleRetention(rule_retention_days, rule_keep_last) if rule_retention_days > 0 else None
+    )
+    telemetry: WorkerTelemetry | None = None
+    if metrics_port is not None:  # pragma: no cover - the loop is exercised in unit tests
+        telemetry = WorkerTelemetry()
+        telemetry.serve(metrics_port, metrics_host)
 
     def emit(report: PassReport) -> None:
+        if telemetry is not None:  # pragma: no cover - see above
+            telemetry.observe(report)
         typer.echo(json.dumps(report.as_dict(), separators=(",", ":")))
 
     async def main() -> PassReport | None:
@@ -189,6 +229,7 @@ def worker(
                     "min_count": min_count,
                     **_improvement_options(min_improvement, improvement_confidence),
                 },
+                retention=retention,
             )
             if once:
                 report = await gate.run_once()
@@ -1334,7 +1375,7 @@ async def _refresh(database_url: str, config: Any, targets: list[Any]) -> list[A
             RoutingRuleRepository(sessions),
             DriftCheckRepository(sessions),
         )
-        return [(await refresher.refresh(q)).rule for q in targets]
+        return [await refresher.refresh(q) for q in targets]
     finally:
         await engine.dispose()
 
@@ -1370,18 +1411,89 @@ def routing_refresh(
     else:
         targets = [q for q in catalog.questions if config.policy_for(q.id) is not None]
     try:
-        rules = asyncio.run(_refresh(_database_url(url), config, targets))
+        results = asyncio.run(_refresh(_database_url(url), config, targets))
     except SelectionError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
-    for rule in rules:
+    for result in results:
+        rule = result.rule
         typer.echo(
             f"{rule.question_key}: auto {_fmt_threshold(rule.auto_threshold)}, verify "
             f"{_fmt_threshold(rule.verify_threshold)}, "
             f"answer sets {'yes' if rule.conformal else 'no'} "
             f"({rule.eligible} of {rule.labeled} labeled decisions used)"
         )
+        if result.unchanged:
+            typer.echo(f"  unchanged: the active rule {rule.id} already says this; nothing stored")
         typer.echo(f"  {rule.reason}")
+
+
+@routing_app.command("prune")
+def routing_prune(
+    older_than_days: Annotated[
+        float,
+        typer.Option(
+            "--older-than-days",
+            min=0.0,
+            help="Delete retired rules created more than this many days ago.",
+        ),
+    ],
+    question: Annotated[
+        str | None, typer.Argument(help="Question id. Omit to prune every question.")
+    ] = None,
+    keep_last: Annotated[
+        int,
+        typer.Option(
+            min=0, help="Always keep this many of the newest retired rules per question version."
+        ),
+    ] = DEFAULT_KEEP_LAST_RULES,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Count what would be deleted; delete nothing.")
+    ] = False,
+    questions: OptionalCatalogPath = None,
+    url: DatabaseURL = None,
+) -> None:
+    """Apply a retention policy to the routing rule history.
+
+    The active rule, the newest --keep-last retired rules and every rule a drift check
+    names are always kept. Decisions keep their tier and routing reason; their
+    routing_rule_id may then name a deleted rule.
+    """
+    catalog = _catalog_for_ingest(questions)
+    targets = list(catalog.questions)
+    if question is not None:
+        targets = [q for q in targets if q.id == question]
+        if not targets:
+            typer.echo(f"error: unknown question {question}", err=True)
+            raise typer.Exit(code=1)
+    before = datetime.now(UTC) - timedelta(days=older_than_days)
+    results = asyncio.run(
+        _prune(_database_url(url), targets, before=before, keep_last=keep_last, dry_run=dry_run)
+    )
+    verb = "would delete" if dry_run else "deleted"
+    for r in results:
+        typer.echo(
+            f"{r.question_key}: {verb} {r.deleted} retired rules created before "
+            f"{before:%Y-%m-%d %H:%M}Z (kept {r.kept_for_drift} named by drift checks, "
+            f"{r.kept_recent} among the newest {keep_last})"
+        )
+
+
+async def _prune(
+    database_url: str, targets: list[Any], *, before: datetime, keep_last: int, dry_run: bool
+) -> list[Any]:
+    from decision_gate.db import make_engine, make_sessionmaker
+    from decision_gate.db.repository import RoutingRuleRepository
+
+    engine = make_engine(database_url)
+    try:
+        rules = RoutingRuleRepository(make_sessionmaker(engine))
+        return [
+            await rules.prune(q.id, q.version, before=before, keep_last=keep_last, dry_run=dry_run)
+            for q in targets
+        ]
+    finally:
+        await engine.dispose()
 
 
 # --- Review queue ------------------------------------------------------------------------

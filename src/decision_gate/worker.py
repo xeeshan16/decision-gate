@@ -1,14 +1,20 @@
 """The maintenance worker: refit, routing refresh and drift checks, in that order, on a timer.
 
-Each pass runs three steps over the question catalog:
+Each pass runs these steps over the question catalog:
 
 1. **Refit** every question version's calibrator on its labels. A new calibrator is only
    activated when it beats the active one on held-out data.
 2. **Refresh routing** for every routed question, so thresholds are selected on the
    newest active calibrator. The refresher already keeps any drift tightening in force,
    and holds the auto tier when the calibrator changed during open drift.
-3. **Check drift** for every monitored question, last, so a tightening lands on the rule
-   just stored rather than being overwritten by a refresh later in the same pass.
+3. **Check drift** for every monitored question, so a tightening lands on the rule just
+   stored rather than being overwritten by a refresh later in the same pass.
+4. **Prune the rule history** (only with a :class:`RuleRetention`): delete retired routing
+   rules past their retention, last, so nothing a drift check just named is touched.
+
+A refresh that selects exactly the active rule again (no new labels, same calibrator and
+policy) stores nothing and reports ``unchanged``, so an idle question does not add a rule
+to the history every pass.
 
 A failure in one question's step is recorded and the pass moves on: one bad question must
 not stop maintenance for the others. With several worker replicas on PostgreSQL, a
@@ -23,12 +29,13 @@ import contextlib
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from decision_gate.db.repository import RoutingRuleRepository
 from decision_gate.drift_monitor import DriftMonitor
 from decision_gate.refit import RefitJob
 from decision_gate.routing import RoutingConfig, RoutingRefresher
@@ -83,14 +90,35 @@ def pass_lock(engine: AsyncEngine) -> PassLock:
     return AdvisoryLock(engine) if engine.dialect.name == "postgresql" else NoLock()
 
 
+@dataclass(frozen=True, slots=True)
+class RuleRetention:
+    """Delete retired routing rules older than ``days``, keeping the ``keep_last`` newest
+    retired rules per question version and every rule a drift check names."""
+
+    days: float
+    keep_last: int = 10
+
+    def __post_init__(self) -> None:
+        if not self.days > 0:
+            raise ValueError("rule retention needs a positive number of days")
+        if self.keep_last < 0:
+            raise ValueError("keep_last must not be negative")
+
+
 @dataclass(slots=True)
 class StepResult:
     step: str
-    """``refit``, ``routing`` or ``drift``."""
+    """``refit``, ``routing``, ``drift`` or ``retention``."""
     question: str
     status: str
     """The step's own outcome (e.g. ``activated``, ``refreshed``, ``drift``) or ``error``."""
     detail: str
+    count: int | None = None
+    """Rules deleted, for a ``retention`` step."""
+
+
+# What a step returns: its status, a one-line detail and an optional count.
+StepOutcome = tuple[str, str, int | None]
 
 
 @dataclass(slots=True)
@@ -117,7 +145,13 @@ class PassReport:
             "errors": len(self.errors),
             "drifting": self.drifting,
             "steps": [
-                {"step": s.step, "question": s.question, "status": s.status, "detail": s.detail}
+                {
+                    "step": s.step,
+                    "question": s.question,
+                    "status": s.status,
+                    "detail": s.detail,
+                    **({} if s.count is None else {"count": s.count}),
+                }
                 for s in self.steps
             ],
         }
@@ -138,8 +172,14 @@ class MaintenanceWorker:
         monitor: DriftMonitor,
         lock: PassLock | None = None,
         refit_options: dict[str, Any] | None = None,
+        rules: RoutingRuleRepository | None = None,
+        retention: RuleRetention | None = None,
         clock: Callable[[], datetime] = _utcnow,
     ) -> None:
+        if retention is not None and rules is None:
+            raise ValueError("rule retention needs the routing rule repository")
+        self._rules = rules
+        self._retention = retention
         self._questions = list(questions)
         self._routing = routing
         self._refit = refit
@@ -168,33 +208,52 @@ class MaintenanceWorker:
         for q in self._questions:
             if self._monitor.monitored(q):
                 await self._step(report, "drift", q, self._do_drift(q))
+        if self._retention is not None:
+            for q in self._questions:
+                await self._step(report, "retention", q, self._do_retention(q, self._retention))
 
     async def _step(
-        self, report: PassReport, step: str, q: AnyQuestion, work: Awaitable[tuple[str, str]]
+        self, report: PassReport, step: str, q: AnyQuestion, work: Awaitable[StepOutcome]
     ) -> None:
+        count: int | None = None
         try:
-            status, detail = await work
+            status, detail, count = await work
         except Exception as exc:  # one question's failure must not stop the pass
             logger.exception("worker %s failed for %s", step, q.key)
             status, detail = "error", f"{type(exc).__name__}: {exc}"
-        report.steps.append(StepResult(step, q.key, status, detail))
+        report.steps.append(StepResult(step, q.key, status, detail, count))
 
-    async def _do_refit(self, q: AnyQuestion) -> tuple[str, str]:
+    async def _do_refit(self, q: AnyQuestion) -> StepOutcome:
         result = await self._refit.refit(q.id, q.version, **self._refit_options)
-        return result.outcome, result.reason
+        return result.outcome, result.reason, None
 
-    async def _do_refresh(self, q: AnyQuestion) -> tuple[str, str]:
-        rule = (await self._refresher.refresh(q)).rule
+    async def _do_refresh(self, q: AnyQuestion) -> StepOutcome:
+        result = await self._refresher.refresh(q)
+        rule = result.rule
         auto = "none" if rule.auto_threshold is None else f"{rule.auto_threshold:.4f}"
         verify = "none" if rule.verify_threshold is None else f"{rule.verify_threshold:.4f}"
-        return "refreshed", f"auto {auto}, verify {verify}: {rule.reason}"
+        status = "unchanged" if result.unchanged else "refreshed"
+        return status, f"auto {auto}, verify {verify}: {rule.reason}", None
 
-    async def _do_drift(self, q: AnyQuestion) -> tuple[str, str]:
+    async def _do_drift(self, q: AnyQuestion) -> StepOutcome:
         check = await self._monitor.check(q, now=self._clock())
         detail = f"action {check.action}"
         if check.action not in ("none", "skipped") and check.action_reason:
             detail += f": {check.action_reason}"
-        return check.status, detail
+        return check.status, detail, None
+
+    async def _do_retention(self, q: AnyQuestion, retention: RuleRetention) -> StepOutcome:
+        assert self._rules is not None  # checked in __init__
+        before = self._clock() - timedelta(days=retention.days)
+        result = await self._rules.prune(
+            q.id, q.version, before=before, keep_last=retention.keep_last
+        )
+        detail = (
+            f"deleted {result.deleted} retired rules older than {retention.days:g} days "
+            f"(kept {result.kept_for_drift} named by drift checks, {result.kept_recent} "
+            f"among the newest {retention.keep_last})"
+        )
+        return ("pruned" if result.deleted else "kept"), detail, result.deleted
 
     async def run_forever(
         self,
@@ -225,6 +284,7 @@ def build_worker(
     *,
     alerter: Any = None,
     refit_options: dict[str, Any] | None = None,
+    retention: RuleRetention | None = None,
     clock: Callable[[], datetime] = _utcnow,
 ) -> MaintenanceWorker:
     """Wire the worker to one database, the way ``dgate worker`` runs it."""
@@ -234,7 +294,6 @@ def build_worker(
         DecisionRepository,
         DriftCheckRepository,
         OutcomeRepository,
-        RoutingRuleRepository,
     )
     from decision_gate.selection import GateAnalyzer
 
@@ -262,5 +321,7 @@ def build_worker(
         ),
         lock=pass_lock(engine),
         refit_options=refit_options,
+        rules=rules,
+        retention=retention,
         clock=clock,
     )
