@@ -1052,8 +1052,15 @@ pass every `--interval` seconds:
    `dgate calibrators refit`);
 2. **refresh routing** for every routed question, so thresholds are selected on the newest
    calibrator;
-3. **check drift** for every monitored question, last, so a tightening lands on the rule
-   just stored instead of being replaced by a refresh later in the same pass.
+3. **check drift** for every monitored question, so a tightening lands on the rule just
+   stored instead of being replaced by a refresh later in the same pass;
+4. **prune the rule history**, only with `--rule-retention-days` (see below).
+
+A refresh whose selection comes out exactly as the active rule (no new labels, same
+calibrator, same policy, same drift state) stores nothing and reports `unchanged`. The
+selection is deterministic, so a copy would add a row to the rule history every pass
+without saying anything new; a worker on a 5-minute interval would otherwise store 288
+rules a day for a question whose labels arrive once a day.
 
 A failure in one question's step is logged and recorded, and the pass carries on with the
 rest. On PostgreSQL each pass takes a session advisory lock (`pg_try_advisory_lock`), so
@@ -1075,6 +1082,44 @@ routing ticket.handling_minutes@v1  refreshed     auto none, verify none: no act
 drift   refund.eligible@v1          ok            action none
 drift   ticket.queue@v1             insufficient  action none
 drift   ticket.handling_minutes@v1  insufficient  action none
+```
+
+**Metrics.** `--metrics-port 9102` serves Prometheus metrics from the loop: passes
+completed or skipped (another replica held the lock), pass duration, when the last pass
+finished, failed steps in the last pass, every step's outcome per question, whether each
+question is drifting, and rules deleted by retention. The full list and the alerts worth
+setting are in the [reference](REFERENCE.md#worker-metrics). From the end-to-end flow
+against a local stack (API, worker on a 5-second interval, PostgreSQL 16), after seven
+passes (excerpt):
+
+```text
+dgate_worker_passes_total{result="completed"} 7.0
+dgate_worker_last_pass_errors 0.0
+dgate_worker_steps_total{question="refund.eligible@v1",status="activated",step="refit"} 2.0
+dgate_worker_steps_total{question="refund.eligible@v1",status="rejected",step="refit"} 2.0
+dgate_worker_steps_total{question="refund.eligible@v1",status="refreshed",step="routing"} 3.0
+dgate_worker_steps_total{question="refund.eligible@v1",status="unchanged",step="routing"} 4.0
+dgate_worker_steps_total{question="ticket.queue@v1",status="unchanged",step="routing"} 6.0
+dgate_worker_drifting{question="refund.eligible@v1"} 0.0
+```
+
+Those seven passes stored five routing rules in all (three for `refund.eligible` while its
+labels and calibrator changed, one for each ticket question), not 21.
+
+**Retention.** Rules are kept for audit, so nothing is deleted unless you ask.
+`--rule-retention-days N` makes each pass delete retired rules older than `N` days, and
+`dgate routing prune --older-than-days N` does the same once (`--dry-run` only counts).
+Always kept: the active rule, the newest `--keep-last` retired rules per question version
+(default 10), and any rule a drift check names as the rule it installed or replaced, since
+the drift history explains routing changes through them. Decisions keep their tier,
+calibrated score and routing reason; only their `routing_rule_id` may then name a deleted
+rule. On the same stack:
+
+```text
+$ dgate routing prune --older-than-days 0 --keep-last 1 --dry-run
+refund.eligible@v1: would delete 0 retired rules created before 2026-12-10 10:12Z (kept 1 named by drift checks, 1 among the newest 1)
+ticket.queue@v1: would delete 0 retired rules created before 2026-12-10 10:12Z (kept 0 named by drift checks, 0 among the newest 1)
+ticket.handling_minutes@v1: would delete 0 retired rules created before 2026-12-10 10:12Z (kept 0 named by drift checks, 0 among the newest 1)
 ```
 
 ## Reliability diagrams

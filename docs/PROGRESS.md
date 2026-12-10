@@ -991,3 +991,61 @@ each rule against an active calibrator and against the raw scores, the stored co
 and the reasons; the HTTP and CLI options and validation; the worker flag; and the
 simulator passing the rule to every refit and printing it. Full suite on PostgreSQL 16: 812
 passed, 2 skipped, 100% line and branch coverage; ruff and strict mypy clean.
+
+## Maintenance (2026-12-10): worker metrics and routing-rule retention
+
+The "worker metrics and rule-history retention" item from "What I'd do next". The worker
+reported only through JSON log lines, and every routing refresh stored a new rule row,
+even when nothing had changed.
+
+**What changed**
+
+- **No copies in the rule history.** A refresh whose selection equals the active rule in
+  every field but its id and time (same policy, calibrator, thresholds, answer-set
+  parameters, label counts, evaluation, reason and drift link) keeps the active rule and
+  stores nothing. The selection is deterministic, so a copy said nothing new. The worker
+  reports such a step as `unchanged`, `POST /v1/routing/refresh` lists the question under
+  `unchanged`, and `dgate routing refresh` says so. JSON columns are compared after the
+  same JSON round trip, so key order from PostgreSQL `jsonb` does not matter; the tests
+  run on SQLite and PostgreSQL 16.
+- **Retention, opt-in.** `RoutingRuleRepository.prune`, `dgate routing prune
+  --older-than-days N [--keep-last K] [--dry-run]` and `dgate worker
+  --rule-retention-days N --rule-keep-last K` delete retired rules older than `N` days.
+  Never deleted: the active rule, the `K` newest retired rules per question version
+  (default 10) and every rule a drift check names (installed or replaced). Deletes run in
+  chunks in one transaction. Decisions keep their tier, calibrated score and reason; only
+  their `routing_rule_id` may then name a deleted rule (documented).
+- **Worker metrics.** `dgate worker --metrics-port PORT [--metrics-host]` serves
+  Prometheus metrics from a background thread with its own registry: passes completed or
+  skipped (lock held elsewhere), pass duration, last pass time per result, failed steps in
+  the last pass, step outcomes per step/question/status, a per-question drift gauge (set
+  only by a check with a verdict) and rules pruned. `--once` with `--metrics-port` is
+  refused (exit 2). Pass reports carry a `count` on retention steps.
+- **Compose and CI.** The Compose worker serves metrics on `localhost:9102` and takes
+  `DGATE_RULE_RETENTION_DAYS` (default 0: keep everything). The stack job now scrapes the
+  worker and checks for completed passes, zero failed steps, an activated calibrator and
+  `unchanged` refreshes.
+
+**Checks**
+
+- I ran the CI stack flow against local processes (API, worker on a 5-second interval,
+  PostgreSQL 16): the end-to-end test passed, and the same greps CI runs matched the
+  worker's metrics. After seven passes the database held five routing rules (three for
+  `refund.eligible` while its labels and calibrator changed, one per ticket question)
+  instead of 21. Docker Hub is blocked here, so the Compose stack itself runs first in CI;
+  `docker compose config` validates locally.
+- The seed-7 simulation report and all six diagrams regenerate byte for byte (its
+  refreshes always follow new labels, so none is deduplicated there).
+- One existing drift test relied on a refresh with no new data storing a new rule to
+  simulate a concurrent writer; it now stores the competing rule directly.
+
+**Tests:** rule comparison (identity, time, status and JSON order ignored; each content
+field matters); refresh without and with new labels through the API and CLI; pruning with
+drift references, `keep_last`, naive cutoffs, chunked deletes, dry runs and the CLI; the
+worker's retention step and its validation; unchanged refreshes from the worker CLI; the
+metrics for completed and skipped passes, and the HTTP endpoint. Full suite on PostgreSQL
+16: 835 passed, 2 skipped, 100% line and branch coverage; ruff, ruff format and strict mypy
+clean.
+
+**Next:** the same for calibrators and drift checks: every pass still stores its refit
+(rejected ones included) and its drift check.

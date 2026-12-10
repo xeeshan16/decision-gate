@@ -120,7 +120,9 @@ The loop closes in the background:
    one), and a signed webhook alert is sent.
 
 A separate `dgate worker` process runs steps 2–4 on a timer; a PostgreSQL advisory lock
-keeps extra replicas from doing the work twice. A candidate model can answer the same
+keeps extra replicas from doing the work twice. It exports Prometheus metrics (passes,
+step outcomes, drift per question), stores a new routing rule only when the selection
+actually changed, and can apply a retention policy to the rule history. A candidate model can answer the same
 traffic in **shadow mode** and be compared with the primary on the same labeled decisions
 (McNemar's exact test plus auto-tier coverage) before it is promoted.
 
@@ -161,8 +163,8 @@ traffic in **shadow mode** and be compared with the primary on the same labeled 
 - Simulator with known ground truth, segment-dependent miscalibration and injected drift.
 - Prometheus `/metrics`, OpenTelemetry traces, a circuit breaker and per-caller rate
   limits.
-- Maintenance worker, SVG reliability diagrams, and a Docker Compose stack tested end to
-  end in CI.
+- Maintenance worker with Prometheus metrics and routing-rule retention, SVG reliability
+  diagrams, and a Docker Compose stack tested end to end in CI.
 
 ## Quick start
 
@@ -278,7 +280,7 @@ DGATE_OTEL_ENABLED=true docker compose --profile otel up --build  # add tracing
 | `postgres` | PostgreSQL 17 with a named volume |
 | `migrate` | Runs `dgate db upgrade` once, then exits; everything else waits for it |
 | `api` | `dgate serve` (fake backend, example catalog and routing), as a non-root user |
-| `worker` | `dgate worker`: refit, routing refresh and drift checks every `DGATE_WORKER_INTERVAL_S` seconds (default 300) |
+| `worker` | `dgate worker`: refit, routing refresh and drift checks every `DGATE_WORKER_INTERVAL_S` seconds (default 300); metrics on `localhost:9102/metrics`; `DGATE_RULE_RETENTION_DAYS` (default 0, keep all) prunes retired routing rules |
 | `kafka`, `outcomes-consumer` | Profile `kafka`: a single-node KRaft broker and `dgate outcomes consume` |
 | `otel-collector` | Profile `otel`: receives the API's traces and logs them |
 
@@ -362,8 +364,10 @@ CI runs on every push:
   stack and runs [tests/e2e/test_stack.py](tests/e2e/test_stack.py): 600 decisions all go
   to a person, their outcomes arrive in batches, the worker fits a calibrator and stores a
   routing rule on its own timer, and new decisions start to be automated, each at or above
-  the rule's threshold. It then sends an outcome through a real Kafka broker and checks
-  that a malformed event lands on the dead-letter topic.
+  the rule's threshold. It checks the worker's metrics (completed passes, no failed step,
+  an activated calibrator, refreshes that stored nothing new), then sends an outcome
+  through a real Kafka broker and checks that a malformed event lands on the dead-letter
+  topic.
 
 ## What I'd do next
 
@@ -379,9 +383,10 @@ CI runs on every push:
 - **Per-segment calibration.** The simulator shows the main failure mode: a calibrator fitted
   on one mix of easy and hard items is wrong for another. Calibrating per declared segment
   (customer tier, ticket source) would narrow that gap.
-- **Worker metrics and rule-history retention.** The worker reports through JSON log lines
-  only, and every routing refresh stores a new rule row; a metrics endpoint and a retention
-  policy for superseded rules would make it easier to run for months.
+- **The same for calibrators and drift checks.** Routing rules are now deduplicated and
+  can be pruned, but every pass still stores its refit (also when it is rejected) and its
+  drift check. Skipping a refit when no label arrived since the last one, and a retention
+  policy for rejected fits and quiet drift checks, would finish the job.
 - **Label delay in the guarantees.** Thresholds assume the labeled decisions represent
   current traffic; outcomes that arrive days late are weighted the same as fresh ones.
 

@@ -22,7 +22,7 @@ The HTTP endpoints, every configuration variable and the question catalog format
 | `POST /v1/calibrators/{id}/activate` | Make a stored calibrator active (roll back); the current one is retired |
 | `POST /v1/thresholds/select` | The lowest automation threshold whose precision meets the target with confidence, the candidate curve and a held-out check. `404` unknown question, `422` invalid options or a calibrator that cannot score the data |
 | `POST /v1/conformal/fit` | A split-conformal predictor for a choice or predicate question, with held-out coverage and set sizes. `422` for score questions |
-| `POST /v1/routing/refresh` | Select and store routing rules for one question (`{"question": ...}`) or every routed one (`{}`). `404` unknown or unrouted question, `422` data that cannot be analysed |
+| `POST /v1/routing/refresh` | Select and store routing rules for one question (`{"question": ...}`) or every routed one (`{}`). A question whose selection equals its active rule keeps that rule and is listed in `unchanged`. `404` unknown or unrouted question, `422` data that cannot be analysed |
 | `GET /v1/routing/status` | Per question version: its policy, its active rule and whether the rule is `current`, or why decisions are going to a human (`no_policy`, `no_rule`, `policy_changed`, `calibrator_changed`) |
 | `GET /v1/routing/rules`, `GET /v1/routing/rules/{id}` | Rule history, newest first (`?question=`, `?version=`, `?status=` filter) |
 | `GET /v1/reviews`, `GET /v1/reviews/{id}` | Review items with the decision a reviewer needs (answer, calibrated probability, answer set, input), earliest deadline first (`?state=available\|claimed\|resolved\|superseded`, `?question=`, `?tier=`, `?claimed_by=`, `?overdue=`) |
@@ -103,3 +103,23 @@ questions:
     max_value: 240
     tolerance: 15         # within 15 minutes counts as correct
 ```
+
+## Worker metrics
+
+`dgate worker --metrics-port PORT` serves these on `http://HOST:PORT/metrics`
+(`--metrics-host`, default `127.0.0.1`; the Compose stack publishes `localhost:9102`). The
+`question` label is the catalog key, e.g. `refund.eligible@v1`.
+
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `dgate_worker_passes_total{result}` | counter | Passes `completed`, or `skipped` while another replica held the lock |
+| `dgate_worker_pass_duration_seconds` | histogram | Duration of completed passes |
+| `dgate_worker_last_pass_timestamp_seconds{result}` | gauge | When the last pass with that result finished (Unix time) |
+| `dgate_worker_last_pass_errors` | gauge | Steps that failed in the last completed pass |
+| `dgate_worker_steps_total{step,question,status}` | counter | Step outcomes: `refit` (`activated`, `rejected`, `candidate`, `skipped`), `routing` (`refreshed`, `unchanged`), `drift` (`ok`, `drift`, `insufficient`), `retention` (`pruned`, `kept`), or `error` |
+| `dgate_worker_drifting{question}` | gauge | `1` if the last drift check with a verdict found drift, `0` if not; absent until one has enough data |
+| `dgate_worker_routing_rules_pruned_total{question}` | counter | Retired routing rules deleted by `--rule-retention-days` |
+
+Useful alerts: no completed pass for a few intervals (take the `max` over replicas, since
+only the replica holding the lock completes passes), `dgate_worker_last_pass_errors > 0`,
+and `dgate_worker_drifting == 1`.
