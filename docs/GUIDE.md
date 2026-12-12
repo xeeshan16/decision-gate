@@ -212,6 +212,22 @@ numbers describe exactly the model that runs. A partial unique index allows only
 active calibrator per question version, and `POST /v1/calibrators/{id}/activate` rolls
 back to any earlier fit.
 
+Each fit records what it was computed from (`evaluation.inputs`): a SHA-256 over the
+labeled decisions it read, the options that change the result (`method`, `holdout`,
+`activate`, `min_improvement`, `improvement_confidence`) and the calibrator it was compared
+with. Fitting is deterministic, so a refit whose newest fit already used those inputs, while
+that incumbent (or the fit itself) is still active, could only store a copy: it stores
+nothing and reports `unchanged`. New labels, other options or a different active
+calibrator refit as usual, and `force` (`--force`) refits anyway. This also keeps a
+rollback in place: after you re-activate an older calibrator, the worker does not fit and
+activate the same replacement again until new labels arrive. From the end-to-end stack,
+after the worker had fitted v1 on 600 labels:
+
+```console
+$ uv run dgate calibrators refit refund.eligible
+refund.eligible@v1           unchanged  n=600    v1 (active) was fitted on these 600 labeled decisions with the same options and active calibrator; nothing new to fit
+```
+
 With the same fake setup as above (1,000 labeled decisions per question from an
 overconfident fake, `overconfidence=2.0`, recorded through the API into PostgreSQL):
 
@@ -273,8 +289,8 @@ ticket.handling_minutes@v1       raw            0.114   0.191   0.6174
 Refit options: `question`, `version` (default: latest in the catalog), `method` (`auto`,
 `platt`, `isotonic`, `temperature`), `holdout` (fraction, default 0.3), `min_count`
 (default 100), `since`/`until` (decision time), `activate` (default true),
-`min_improvement` (nats, default 0) and `improvement_confidence` (default none; `0` turns
-it off on the CLI). The CLI adds
+`min_improvement` (nats, default 0), `improvement_confidence` (default none; `0` turns
+it off on the CLI) and `force` (default false). The CLI adds
 `--all` to refit every question version that has labels, which is what a scheduled job
 runs. Hand-worked fixtures, optimality checks and recovery of known distortions are in
 [tests/test_calibrators.py](../tests/test_calibrators.py). `/v1/decide` applies the active calibrator
@@ -1054,13 +1070,14 @@ pass every `--interval` seconds:
    calibrator;
 3. **check drift** for every monitored question, so a tightening lands on the rule just
    stored instead of being replaced by a refresh later in the same pass;
-4. **prune the rule history**, only with `--rule-retention-days` (see below).
+4. **prune the history**, only with `--retention-days` (see below).
 
-A refresh whose selection comes out exactly as the active rule (no new labels, same
-calibrator, same policy, same drift state) stores nothing and reports `unchanged`. The
-selection is deterministic, so a copy would add a row to the rule history every pass
-without saying anything new; a worker on a 5-minute interval would otherwise store 288
-rules a day for a question whose labels arrive once a day.
+A refit whose newest fit already used the same labels and options against the calibrator
+active now, and a refresh whose selection comes out exactly as the active rule (no new
+labels, same calibrator, same policy, same drift state), store nothing and report
+`unchanged`. Both are deterministic, so a copy would add a row every pass without saying
+anything new; a worker on a 5-minute interval would otherwise store 288 fits and 288 rules
+a day for a question whose labels arrive once a day.
 
 A failure in one question's step is logged and recorded, and the pass carries on with the
 rest. On PostgreSQL each pass takes a session advisory lock (`pg_try_advisory_lock`), so
@@ -1087,39 +1104,55 @@ drift   ticket.handling_minutes@v1  insufficient  action none
 **Metrics.** `--metrics-port 9102` serves Prometheus metrics from the loop: passes
 completed or skipped (another replica held the lock), pass duration, when the last pass
 finished, failed steps in the last pass, every step's outcome per question, whether each
-question is drifting, and rules deleted by retention. The full list and the alerts worth
-setting are in the [reference](REFERENCE.md#worker-metrics). From the end-to-end flow
-against a local stack (API, worker on a 5-second interval, PostgreSQL 16), after seven
-passes (excerpt):
+question is drifting, and records deleted by retention per history. The full list and the
+alerts worth setting are in the [reference](REFERENCE.md#worker-metrics). From the
+end-to-end flow against a local stack (API, worker on a 5-second interval with
+`--retention-days 1`, PostgreSQL 16), after five passes, the first three before any label
+arrived (excerpt):
 
 ```text
-dgate_worker_passes_total{result="completed"} 7.0
+dgate_worker_passes_total{result="completed"} 5.0
 dgate_worker_last_pass_errors 0.0
-dgate_worker_steps_total{question="refund.eligible@v1",status="activated",step="refit"} 2.0
-dgate_worker_steps_total{question="refund.eligible@v1",status="rejected",step="refit"} 2.0
-dgate_worker_steps_total{question="refund.eligible@v1",status="refreshed",step="routing"} 3.0
-dgate_worker_steps_total{question="refund.eligible@v1",status="unchanged",step="routing"} 4.0
-dgate_worker_steps_total{question="ticket.queue@v1",status="unchanged",step="routing"} 6.0
+dgate_worker_steps_total{question="refund.eligible@v1",status="skipped",step="refit"} 3.0
+dgate_worker_steps_total{question="refund.eligible@v1",status="activated",step="refit"} 1.0
+dgate_worker_steps_total{question="refund.eligible@v1",status="unchanged",step="refit"} 1.0
+dgate_worker_steps_total{question="refund.eligible@v1",status="refreshed",step="routing"} 2.0
+dgate_worker_steps_total{question="refund.eligible@v1",status="unchanged",step="routing"} 3.0
+dgate_worker_steps_total{question="ticket.queue@v1",status="unchanged",step="routing"} 4.0
+dgate_worker_steps_total{question="refund.eligible@v1",status="kept",step="retention"} 5.0
 dgate_worker_drifting{question="refund.eligible@v1"} 0.0
 ```
 
-Those seven passes stored five routing rules in all (three for `refund.eligible` while its
-labels and calibrator changed, one for each ticket question), not 21.
+Those five passes stored one calibrator and four routing rules (two for `refund.eligible`,
+one for each ticket question). Drift checks are stored on every pass; retention is what
+bounds them.
 
-**Retention.** Rules are kept for audit, so nothing is deleted unless you ask.
-`--rule-retention-days N` makes each pass delete retired rules older than `N` days, and
-`dgate routing prune --older-than-days N` does the same once (`--dry-run` only counts).
-Always kept: the active rule, the newest `--keep-last` retired rules per question version
-(default 10), and any rule a drift check names as the rule it installed or replaced, since
-the drift history explains routing changes through them. Decisions keep their tier,
-calibrated score and routing reason; only their `routing_rule_id` may then name a deleted
-rule. On the same stack:
+**Retention.** History is kept for audit, so nothing is deleted unless you ask.
+`--retention-days N` makes each pass delete records older than `N` days from three
+histories, and `dgate routing prune`, `dgate calibrators prune` and `dgate drift prune`
+(each `--older-than-days N`, `--dry-run` only counts) do the same once for one history:
+
+- **retired routing rules**, except any rule a drift check names as the rule it installed
+  or replaced, since the drift history explains routing changes through them. Decisions
+  keep their tier, calibrated score and routing reason; only their `routing_rule_id` may
+  then name a deleted rule;
+- **rejected fits**, which never routed a decision. Active, retired and candidate fits are
+  never deleted, nor is a fit a routing rule names or the newest fit (version numbers
+  continue from it, and the next refit compares its inputs with it);
+- **quiet drift checks**: no drift found (`ok` or `insufficient`), action `none`, no alert.
+  Checks that found drift, acted, were skipped or alerted (recoveries included) are the
+  drift history and stay, as do a check a routing rule names and the newest check (the
+  next one compares itself with it to decide whether to alert).
+
+In each history the newest `--keep-last` prunable records per question version (default 10)
+stay whatever their age; the worker's `--keep-last` applies to all three. The older names
+`--rule-retention-days` and `--rule-keep-last` still work. On the same stack:
 
 ```text
-$ dgate routing prune --older-than-days 0 --keep-last 1 --dry-run
-refund.eligible@v1: would delete 0 retired rules created before 2026-12-10 10:12Z (kept 1 named by drift checks, 1 among the newest 1)
-ticket.queue@v1: would delete 0 retired rules created before 2026-12-10 10:12Z (kept 0 named by drift checks, 0 among the newest 1)
-ticket.handling_minutes@v1: would delete 0 retired rules created before 2026-12-10 10:12Z (kept 0 named by drift checks, 0 among the newest 1)
+$ dgate drift prune --older-than-days 0 --keep-last 2 --dry-run
+refund.eligible@v1: would delete 4 quiet drift checks created before 2026-12-12 10:04Z (kept 0 still referenced or newest, 2 among the newest 2)
+ticket.queue@v1: would delete 4 quiet drift checks created before 2026-12-12 10:04Z (kept 0 still referenced or newest, 2 among the newest 2)
+ticket.handling_minutes@v1: would delete 4 quiet drift checks created before 2026-12-12 10:04Z (kept 0 still referenced or newest, 2 among the newest 2)
 ```
 
 ## Reliability diagrams

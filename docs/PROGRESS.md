@@ -1049,3 +1049,64 @@ clean.
 
 **Next:** the same for calibrators and drift checks: every pass still stores its refit
 (rejected ones included) and its drift check.
+
+## Maintenance (2026-12-12): unchanged refits and history retention
+
+The "same for calibrators and drift checks" item from "What I'd do next". After the
+routing-rule work two days ago, every worker pass still stored a refit (rejected copies
+included) and a drift check, and only routing rules could be pruned.
+
+**What changed**
+
+- **Unchanged refits store nothing.** Each fit records its inputs in `evaluation.inputs`:
+  a SHA-256 over the labeled decisions it read (decision time, confidence, correctness,
+  distribution, answer and outcome, with times in UTC and JSON keys sorted, so SQLite and
+  PostgreSQL agree), the options that change the result and the calibrator it was compared
+  with. When the newest fit has the same inputs and that incumbent, or the fit itself, is
+  still active, the job returns `unchanged` with no record. New labels, other options or a
+  different active calibrator refit as before; `force` (API) and `--force` (CLI) refit
+  anyway. Fits stored earlier have no inputs and are refitted once.
+- **Rollbacks stick.** Before this, a rollback to an older calibrator was undone by the
+  next pass: it refit on the same labels and re-activated the fit the operator had just
+  rolled back. A rollback to the fit's own incumbent now counts as "nothing changed".
+- **Retention for fits and drift checks.** `CalibratorRepository.prune` deletes old
+  rejected fits (never active, retired or candidate ones, a fit a routing rule names, or
+  the newest fit, which version numbers and the unchanged check depend on).
+  `DriftCheckRepository.prune` deletes old quiet checks (no drift, action `none`, no
+  alert), never one a rule names or the newest one, which the next check reads to decide
+  whether to alert. Both keep the newest `K` prunable records per question version. The
+  three histories share one chunked delete that re-applies its filter to the delete.
+- **CLI and worker.** `dgate calibrators prune` and `dgate drift prune` mirror
+  `dgate routing prune`. The worker's retention step prunes all three histories with
+  `--retention-days N --keep-last K` (the `--rule-*` names still work); its step carries a
+  per-history `pruned` count, and `dgate_worker_history_pruned_total{question,history}`
+  replaces the rules-only counter. Compose reads `DGATE_RETENTION_DAYS`.
+- **CI.** The stack job runs the worker with retention on, waits (up to a minute) for a
+  refit reported as `unchanged`, and checks the retention step ran.
+
+**Checks**
+
+- I ran the CI stack flow against local processes (API, worker on a 5-second interval with
+  `--retention-days 1`, PostgreSQL 16): the end-to-end test passed and every grep the CI
+  job runs matched, the new ones included. After five passes the database held one
+  calibrator; before this change each later pass would have added a rejected fit. A
+  manual `dgate calibrators refit refund.eligible` then reported `unchanged`, and
+  `dgate drift prune --dry-run` counted the quiet checks it would delete. Docker Hub is
+  blocked here, so the Compose stack itself runs first in CI.
+- The seed-7 simulation report and all six diagrams regenerate byte for byte (its refits
+  always follow new labels, so none is skipped there).
+- Two existing tests relied on a second refit on the same labels storing a rejected fit;
+  one now passes `force=True`, and the worker test now expects `unchanged` and adds labels
+  to see a real refit.
+
+**Tests:** the digest (UTC normalisation, key order, which fields count); unchanged after
+an activation and after a rejection; new labels and other options refit; a changed active
+calibrator refits while a rollback is kept; fits without recorded inputs; `force` through
+the API and CLI. Retention for fits (status, references, the newest fit, `keep_last`, age,
+version numbers after a prune) and for drift checks (drift, actions, alerts, references,
+the newest check, `keep_last`); the two new CLI commands; a worker pass pruning every
+history; the new metric. Full suite on PostgreSQL 16: 862 passed, 2 skipped, 100% line and
+branch coverage; ruff, ruff format and strict mypy clean.
+
+**Next:** the remaining "What I'd do next" items are larger features (promotion on the
+routing tail, a reviewer UI, per-segment calibration, label delay).

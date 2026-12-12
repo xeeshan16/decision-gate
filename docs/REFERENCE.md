@@ -17,7 +17,7 @@ The HTTP endpoints, every configuration variable and the question catalog format
 | `POST /v1/outcomes/batch` | Up to 1,000 outcomes with a per-item status |
 | `GET /v1/outcomes/stats` | Per question version: decisions, labeled, label rate, raw accuracy, mean raw confidence and the gap (`?question=` filters) |
 | `GET /v1/calibration/metrics` | ECE, MCE, Brier, log loss, multi-class scores and reliability bins per question version, optionally per backend and model version |
-| `POST /v1/calibrators/refit` | Fit calibrators on labeled decisions and activate the best if it wins on held-out data. `404` unknown question, `422` invalid options (e.g. `temperature` on a score question) |
+| `POST /v1/calibrators/refit` | Fit calibrators on labeled decisions and activate the best if it wins on held-out data. Outcome `unchanged` (nothing stored) when the newest fit already used the same labels and options against the calibrator active now; `"force": true` refits anyway. `404` unknown question, `422` invalid options (e.g. `temperature` on a score question) |
 | `GET /v1/calibrators`, `GET /v1/calibrators/{id}` | The calibrator registry (`?question=`, `?version=`, `?status=` filter) with parameters and held-out evaluation |
 | `POST /v1/calibrators/{id}/activate` | Make a stored calibrator active (roll back); the current one is retired |
 | `POST /v1/thresholds/select` | The lowest automation threshold whose precision meets the target with confidence, the candidate curve and a held-out check. `404` unknown question, `422` invalid options or a calibrator that cannot score the data |
@@ -116,9 +116,9 @@ questions:
 | `dgate_worker_pass_duration_seconds` | histogram | Duration of completed passes |
 | `dgate_worker_last_pass_timestamp_seconds{result}` | gauge | When the last pass with that result finished (Unix time) |
 | `dgate_worker_last_pass_errors` | gauge | Steps that failed in the last completed pass |
-| `dgate_worker_steps_total{step,question,status}` | counter | Step outcomes: `refit` (`activated`, `rejected`, `candidate`, `skipped`), `routing` (`refreshed`, `unchanged`), `drift` (`ok`, `drift`, `insufficient`), `retention` (`pruned`, `kept`), or `error` |
+| `dgate_worker_steps_total{step,question,status}` | counter | Step outcomes: `refit` (`activated`, `rejected`, `candidate`, `skipped`, `unchanged`), `routing` (`refreshed`, `unchanged`), `drift` (`ok`, `drift`, `insufficient`), `retention` (`pruned`, `kept`), or `error` |
 | `dgate_worker_drifting{question}` | gauge | `1` if the last drift check with a verdict found drift, `0` if not; absent until one has enough data |
-| `dgate_worker_routing_rules_pruned_total{question}` | counter | Retired routing rules deleted by `--rule-retention-days` |
+| `dgate_worker_history_pruned_total{question,history}` | counter | Records deleted by `--retention-days`, per history: `routing_rules` (retired), `calibrators` (rejected fits), `drift_checks` (quiet checks) |
 
 Useful alerts: no completed pass for a few intervals (take the `max` over replicas, since
 only the replica holding the lock completes passes), `dgate_worker_last_pass_errors > 0`,
