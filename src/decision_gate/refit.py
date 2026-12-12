@@ -27,14 +27,25 @@ raw scores on the held-out data: it has no gain left to protect.
 
 The stored calibrator is the one fitted on the training split, i.e. exactly the model the
 held-out numbers describe. Nothing is stored when there are too few labels.
+
+Every fit also stores what it was computed from (``evaluation["inputs"]``): a digest of
+the labeled decisions, the options that change the result and the calibrator that was
+active. Fitting and scoring are deterministic, so when the newest fit was computed from
+exactly those inputs and the same calibrator is still active (or the newest fit itself
+is), a refit could only store a copy of it: the job reports ``unchanged`` and stores
+nothing. That keeps an idle question from adding a rejected fit to the registry on every
+worker pass, and it keeps a calibrator an operator rolled back to from being replaced
+again before new labels arrive. ``force=True`` refits anyway.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from statistics import NormalDist
 from typing import Any, Literal, get_args
 
@@ -56,7 +67,7 @@ from decision_gate.metrics import calibration_metrics, log_losses
 
 MethodChoice = Literal["auto", "platt", "isotonic", "temperature"]
 METHOD_CHOICES: tuple[MethodChoice, ...] = get_args(MethodChoice)
-RefitOutcome = Literal["activated", "candidate", "rejected", "skipped"]
+RefitOutcome = Literal["activated", "candidate", "rejected", "skipped", "unchanged"]
 
 DEFAULT_HOLDOUT = 0.3
 DEFAULT_MIN_COUNT = 100
@@ -93,6 +104,48 @@ def calibration_data(rows: Sequence[LabeledRow]) -> CalibrationData:
             truths=tuple(answer_key(row.outcome) for row in rows),
         )
     return CalibrationData(confidences, correct)
+
+
+def labels_digest(rows: Sequence[LabeledRow]) -> str:
+    """A SHA-256 over everything a fit reads from the labeled decisions, in order.
+
+    Two row lists with the same digest give the same training split, the same held-out
+    split and therefore the same fit. Times are normalised to UTC (SQLite returns naive
+    ones) and JSON keys are sorted, so the digest does not depend on the database.
+    """
+    digest = hashlib.sha256()
+    for row in rows:
+        created = row.created_at
+        if created is not None and created.tzinfo is None:
+            created = created.replace(tzinfo=UTC)
+        item = [
+            created.isoformat() if created else None,
+            row.confidence,
+            row.correct,
+            row.probabilities,
+            row.answer,
+            row.outcome,
+        ]
+        digest.update(json.dumps(item, sort_keys=True, separators=(",", ":")).encode())
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
+def _same_inputs(latest: CalibratorRecord, inputs: dict[str, Any]) -> bool:
+    """Whether ``latest`` was fitted on ``inputs`` against what is active now.
+
+    The incumbent the fit was compared with must still be active, or the fit itself must
+    be: once it was activated, a refit would only compare it with itself and reject the
+    copy. If an operator rolled back to the old incumbent, that is respected too.
+    """
+    stored = (latest.evaluation or {}).get("inputs")
+    if not isinstance(stored, dict):
+        return False  # fitted before inputs were recorded
+    active_id = inputs["incumbent_id"]
+    same = {k: v for k, v in stored.items() if k != "incumbent_id"} == {
+        k: v for k, v in inputs.items() if k != "incumbent_id"
+    }
+    return same and active_id in (stored.get("incumbent_id"), str(latest.id))
 
 
 def score(predicted: np.ndarray, correct: np.ndarray) -> dict[str, float]:
@@ -286,7 +339,14 @@ class RefitJob:
         activate: bool = True,
         min_improvement: float = DEFAULT_MIN_IMPROVEMENT,
         improvement_confidence: float | None = DEFAULT_IMPROVEMENT_CONFIDENCE,
+        force: bool = False,
     ) -> RefitResult:
+        """Fit, compare and store one question version's calibrator.
+
+        Returns ``skipped`` (too few labels), ``unchanged`` (the newest fit already used
+        these labels and options against the calibrator active now; unless ``force``) or
+        the stored fit's outcome.
+        """
         if method not in METHOD_CHOICES:
             raise CalibrationError(f"unknown method {method!r}; choose from {METHOD_CHOICES}")
         if not 0.0 < holdout < 1.0:
@@ -316,6 +376,30 @@ class RefitJob:
                 outcome="skipped",
                 reason=f"{len(rows)} labeled decisions, fewer than min_count={min_count}",
             )
+        incumbent_record = await self._calibrators.active(question_id, question_version)
+        inputs: dict[str, Any] = {
+            "labels_sha256": labels_digest(rows),
+            "method": method,
+            "holdout": holdout,
+            "activate": activate,
+            "min_improvement": min_improvement,
+            "improvement_confidence": improvement_confidence,
+            "incumbent_id": str(incumbent_record.id) if incumbent_record else None,
+        }
+        if not force:
+            newest = await self._calibrators.find(
+                question_id=question_id, question_version=question_version, limit=1
+            )
+            if newest and _same_inputs(newest[0], inputs):
+                fit = newest[0]
+                return RefitResult(
+                    **result_base,
+                    outcome="unchanged",
+                    reason=(
+                        f"v{fit.version} ({fit.status}) was fitted on these {len(rows)} labeled "
+                        "decisions with the same options and active calibrator; nothing new to fit"
+                    ),
+                )
         n_holdout = max(1, math.ceil(len(rows) * holdout))
         n_train = len(rows) - n_holdout
         data = calibration_data(rows)
@@ -331,7 +415,6 @@ class RefitJob:
             scores[name] = score(calibrator.predict(test), test.correct)
         best = min(methods, key=lambda name: (scores[name]["log_loss"], scores[name]["brier"]))
 
-        incumbent_record = await self._calibrators.active(question_id, question_version)
         incumbent: dict[str, Any] | None = None
         comparison: Comparison | None = None
         against = f"raw {raw['log_loss']:.4f}"
@@ -417,6 +500,7 @@ class RefitJob:
                 "candidates": scores,
                 "incumbent": incumbent,
                 "comparison": {"against": compared_with, **comparison.as_dict()},
+                "inputs": inputs,
             },
         )
         stored = await self._calibrators.add(record)
@@ -449,4 +533,5 @@ __all__ = [
     "calibration_data",
     "candidate_methods",
     "compare_with_incumbent",
+    "labels_digest",
 ]

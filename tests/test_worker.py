@@ -90,13 +90,16 @@ def test_a_pass_refits_then_refreshes_then_checks_drift(
     assert payload["drifting"] == []
     assert len(payload["steps"]) == 7
 
-    # The next pass keeps the active calibrator unless a refit beats it.
+    # No label arrived since: the next pass neither refits nor stores a rule.
     again = run(_pass(database_url, example_catalog, routing))
-    assert {(s.step, s.question): s.status for s in again.steps}["refit", "refund.eligible@v1"] in (
-        "rejected",
-        "activated",
-        "candidate",
-    )
+    statuses = {(s.step, s.question): s.status for s in again.steps}
+    assert statuses["refit", "refund.eligible@v1"] == "unchanged"
+    assert statuses["routing", "refund.eligible@v1"] == "unchanged"
+
+    seed_fake(database_url, example_catalog, "refund.eligible", 100, start=600)
+    third = run(_pass(database_url, example_catalog, routing))
+    statuses = {(s.step, s.question): s.status for s in third.steps}
+    assert statuses["refit", "refund.eligible@v1"] in ("rejected", "activated")
 
 
 class _Boom:

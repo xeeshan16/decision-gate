@@ -31,6 +31,7 @@ from decision_gate.refit import (
     calibration_data,
     candidate_methods,
     compare_with_incumbent,
+    labels_digest,
 )
 
 runner = CliRunner()
@@ -382,7 +383,8 @@ class TestRefitJob:
 
         async def work(job: RefitJob, calibrators: CalibratorRepository) -> Any:
             first = await job.refit("refund.eligible", 1, method="platt")
-            second = await job.refit("refund.eligible", 1, method="platt")
+            # Without force, nothing changed since the first fit: see TestUnchangedRefits.
+            second = await job.refit("refund.eligible", 1, method="platt", force=True)
             return first, second, await calibrators.active("refund.eligible", 1)
 
         first, second, active = run(with_repos(database_url, work))
@@ -634,6 +636,168 @@ class TestRefitJob:
             run(with_repos(sqlite_url, work))
 
 
+class TestUnchangedRefits:
+    """A refit with nothing new to learn from stores nothing."""
+
+    def test_labels_digest_is_stable_and_sensitive(self) -> None:
+        aware = LabeledRow("q", 1, "fake", "m", 0.9, True, {"b": 0.1, "a": 0.9}, True, True, BASE)
+        naive = LabeledRow(
+            "q", 1, "fake", "m", 0.9, True, {"a": 0.9, "b": 0.1}, True, True,
+            BASE.replace(tzinfo=None),
+        )  # fmt: skip
+        assert labels_digest([aware]) == labels_digest([naive])
+        # Backend and model version do not enter a fit, so they do not enter the digest.
+        other_model = LabeledRow(
+            "q", 1, "other", "m2", 0.9, True, {"a": 0.9, "b": 0.1}, True, True, BASE
+        )
+        assert labels_digest([other_model]) == labels_digest([aware])
+        relabeled = LabeledRow(
+            "q", 1, "fake", "m", 0.9, False, {"a": 0.9, "b": 0.1}, False, True, BASE
+        )
+        assert labels_digest([relabeled]) != labels_digest([aware])
+        assert labels_digest([aware, aware]) != labels_digest([aware])
+        assert labels_digest([]) != labels_digest([aware])
+
+    def test_no_new_labels_stores_nothing_until_labels_or_options_change(
+        self, database_url: str, example_catalog: QuestionCatalog
+    ) -> None:
+        seed_fake(database_url, example_catalog, "refund.eligible", 300)
+
+        async def work(job: RefitJob, calibrators: CalibratorRepository) -> Any:
+            first = await job.refit("refund.eligible", 1)
+            idle = [await job.refit("refund.eligible", 1) for _ in range(3)]
+            other_options = await job.refit("refund.eligible", 1, holdout=0.25)
+            idle_again = await job.refit("refund.eligible", 1, holdout=0.25)
+            stored = await calibrators.find(question_id="refund.eligible")
+            return first, idle, other_options, idle_again, stored
+
+        first, idle, other_options, idle_again, stored = run(with_repos(database_url, work))
+        assert first.outcome == "activated"
+        assert first.record is not None
+        inputs = first.record.evaluation["inputs"]
+        assert inputs["incumbent_id"] is None
+        assert (inputs["method"], inputs["holdout"], inputs["activate"]) == ("auto", 0.3, True)
+        assert len(inputs["labels_sha256"]) == 64
+        assert {r.outcome for r in idle} == {"unchanged"}
+        assert all(r.record is None and r.labeled == 300 for r in idle)
+        assert idle[0].reason == (
+            "v1 (active) was fitted on these 300 labeled decisions with the same options and "
+            "active calibrator; nothing new to fit"
+        )
+        # Another holdout is another fit, compared with the active v1.
+        assert other_options.record is not None
+        assert other_options.record.evaluation["inputs"]["incumbent_id"] == str(first.record.id)
+        assert idle_again.outcome == "unchanged"
+        assert [r.version for r in stored] == [2, 1]
+
+        seed_fake(database_url, example_catalog, "refund.eligible", 50, start=300)
+
+        async def after_labels(job: RefitJob, _: CalibratorRepository) -> Any:
+            return await job.refit("refund.eligible", 1, holdout=0.25)
+
+        fresh = run(with_repos(database_url, after_labels))
+        assert fresh.outcome != "unchanged"
+        assert fresh.labeled == 350
+        assert fresh.record is not None
+        assert fresh.record.version == 3
+
+    def test_a_rejected_fit_is_not_repeated_while_its_incumbent_stays_active(
+        self, database_url: str, example_catalog: QuestionCatalog
+    ) -> None:
+        seed_fake(database_url, example_catalog, "refund.eligible", 300)
+
+        async def work(job: RefitJob, calibrators: CalibratorRepository) -> Any:
+            first = await job.refit("refund.eligible", 1, method="platt")
+            rejected = await job.refit("refund.eligible", 1, method="platt", force=True)
+            again = await job.refit("refund.eligible", 1, method="platt")
+            return first, rejected, again, await calibrators.find(question_id="refund.eligible")
+
+        first, rejected, again, stored = run(with_repos(database_url, work))
+        assert (first.outcome, rejected.outcome, again.outcome) == (
+            "activated",
+            "rejected",
+            "unchanged",
+        )
+        assert again.reason.startswith("v2 (rejected) was fitted on these 300")
+        assert [(r.version, r.status) for r in stored] == [(2, "rejected"), (1, "active")]
+
+    def test_a_changed_active_calibrator_refits_and_a_rollback_is_kept(
+        self, database_url: str, example_catalog: QuestionCatalog
+    ) -> None:
+        seed_fake(database_url, example_catalog, "refund.eligible", 300)
+        identity = CalibratorRecord(
+            question_id="refund.eligible",
+            question_version=1,
+            method="platt",
+            params={"a": 1.0, "b": 0.0},
+            status="active",
+            reason="test",
+            train_count=0,
+            holdout_count=0,
+            evaluation={},
+        )
+        other = CalibratorRecord(
+            question_id="refund.eligible",
+            question_version=1,
+            method="platt",
+            params={"a": 0.5, "b": 0.0},
+            status="candidate",
+            reason="test",
+            train_count=0,
+            holdout_count=0,
+            evaluation={},
+        )
+
+        async def work(job: RefitJob, calibrators: CalibratorRepository) -> Any:
+            await calibrators.add(identity)  # v1, active
+            beat = await job.refit("refund.eligible", 1)  # v2 replaces it
+            # An operator rolls back to v1: the fit compared with v1 is not redone, so the
+            # worker's next pass does not undo the rollback.
+            await calibrators.activate(identity.id)
+            kept = await job.refit("refund.eligible", 1)
+            # Someone activates a calibrator the newest fit was never compared with.
+            await calibrators.add(other)  # v3, candidate
+            await calibrators.activate(other.id)
+            refit = await job.refit("refund.eligible", 1)
+            return beat, kept, refit, await calibrators.active("refund.eligible", 1)
+
+        beat, kept, refit, active = run(with_repos(database_url, work))
+        assert beat.outcome == "activated"
+        assert kept.outcome == "unchanged"
+        assert kept.reason.startswith("v2 (retired) was fitted")
+        assert refit.outcome != "unchanged"
+        assert refit.record is not None
+        assert refit.record.version == 4
+        assert refit.record.evaluation["inputs"]["incumbent_id"] == str(other.id)
+        assert active is not None
+        assert refit.outcome != "activated" or active.id == refit.record.id
+
+    def test_fits_stored_before_inputs_were_recorded_are_refitted(
+        self, database_url: str, example_catalog: QuestionCatalog
+    ) -> None:
+        seed_fake(database_url, example_catalog, "refund.eligible", 300)
+        legacy = CalibratorRecord(
+            question_id="refund.eligible",
+            question_version=1,
+            method="platt",
+            params={"a": 1.0, "b": 0.0},
+            status="rejected",
+            reason="test",
+            train_count=0,
+            holdout_count=0,
+            evaluation={"split": "chronological"},
+        )
+
+        async def work(job: RefitJob, calibrators: CalibratorRepository) -> Any:
+            await calibrators.add(legacy)
+            return await job.refit("refund.eligible", 1)
+
+        result = run(with_repos(database_url, work))
+        assert result.outcome == "activated"
+        assert result.record is not None
+        assert result.record.version == 2
+
+
 class TestRegistry:
     def record(self, status: str = "candidate", question: str = "q") -> CalibratorRecord:
         return CalibratorRecord(
@@ -757,6 +921,11 @@ class TestApi:
         plain = client.post("/v1/calibrators/refit", json=payload).json()
         assert plain["outcome"] == "activated"
         assert plain["calibrator"]["evaluation"]["comparison"]["cleared"]
+        unchanged = client.post("/v1/calibrators/refit", json=payload).json()
+        assert (unchanged["outcome"], unchanged["calibrator"]) == ("unchanged", None)
+        forced = client.post("/v1/calibrators/refit", json={**payload, "force": True}).json()
+        assert forced["outcome"] == "rejected"
+        assert forced["calibrator"]["version"] == plain["calibrator"]["version"] + 1
 
     def test_skipped_and_errors(
         self, client: TestClient, database_url: str, example_catalog: QuestionCatalog
@@ -868,6 +1037,14 @@ class TestCli:
         assert (comparison["min_improvement"], comparison["confidence"]) == (0.02, None)
         plain = runner.invoke(cli, [*base, "--json"])
         assert json.loads(plain.output)["results"][0]["outcome"] == "activated"
+        unchanged = runner.invoke(cli, base)
+        assert unchanged.exit_code == 0, unchanged.output
+        assert "unchanged  n=300" in unchanged.output
+        assert "nothing new to fit" in unchanged.output
+        assert "[v" not in unchanged.output
+        forced = runner.invoke(cli, [*base, "--force"])
+        assert "rejected" in forced.output
+        assert "[v5 " in forced.output
 
     def test_errors(self, sqlite_url: str, example_catalog: QuestionCatalog) -> None:
         base = ["calibrators", "refit", "--url", sqlite_url]

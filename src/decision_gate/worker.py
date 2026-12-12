@@ -12,9 +12,10 @@ Each pass runs these steps over the question catalog:
 4. **Prune the rule history** (only with a :class:`RuleRetention`): delete retired routing
    rules past their retention, last, so nothing a drift check just named is touched.
 
-A refresh that selects exactly the active rule again (no new labels, same calibrator and
-policy) stores nothing and reports ``unchanged``, so an idle question does not add a rule
-to the history every pass.
+A refit whose newest fit already used the same labels and options against the calibrator
+active now, and a refresh that selects exactly the active rule again (no new labels, same
+calibrator and policy), store nothing and report ``unchanged``, so an idle question does
+not add a fit and a rule to the history every pass.
 
 A failure in one question's step is recorded and the pass moves on: one bad question must
 not stop maintenance for the others. With several worker replicas on PostgreSQL, a

@@ -838,6 +838,12 @@ def calibrators_refit(
     ] = True,
     min_improvement: MinImprovementOption = 0.0,
     improvement_confidence: ImprovementConfidenceOption = 0.0,
+    force: Annotated[
+        bool,
+        typer.Option(
+            "--force", help="Fit even when nothing changed since the newest fit (no new labels)."
+        ),
+    ] = False,
     questions: OptionalCatalogPath = None,
     as_json: Annotated[bool, typer.Option("--json", help="Print JSON instead.")] = False,
     url: DatabaseURL = None,
@@ -846,7 +852,8 @@ def calibrators_refit(
 
     A fit replaces the active calibrator only if its paired held-out log-loss improvement
     exceeds --min-improvement; with --improvement-confidence, its lower confidence bound
-    must.
+    must. When the newest fit already used the same labels and options against the
+    calibrator active now, nothing is stored ("unchanged"); --force refits anyway.
     """
     from decision_gate.calibrators import CalibrationError
     from decision_gate.refit import METHOD_CHOICES
@@ -871,6 +878,7 @@ def calibrators_refit(
         "since": _as_utc(since),
         "until": _as_utc(until),
         "activate": activate,
+        "force": force,
         **_improvement_options(min_improvement, improvement_confidence),
     }
 

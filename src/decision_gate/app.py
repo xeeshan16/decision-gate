@@ -334,6 +334,11 @@ class RefitIn(BaseModel):
         "calibrator (e.g. 0.95). Null, the default, compares the plain mean improvement "
         "with min_improvement.",
     )
+    force: bool = Field(
+        default=False,
+        description="Fit even when the newest fit already used exactly these labels and "
+        "options against the calibrator active now (the result would be a copy of it).",
+    )
 
 
 class RefitOut(BaseModel):
@@ -763,6 +768,10 @@ def create_app(
         paired log-loss improvement (or, with ``improvement_confidence``, that
         improvement's lower confidence bound) must exceed ``min_improvement``. Both are
         waived when the active calibrator no longer beats raw.
+
+        When the newest fit already used exactly these labeled decisions and options
+        against the calibrator active now, nothing is fitted or stored and the outcome is
+        ``unchanged``; ``force`` refits anyway.
         """
         version = request.version
         if version is None:
@@ -782,6 +791,7 @@ def create_app(
                 activate=request.activate,
                 min_improvement=request.min_improvement,
                 improvement_confidence=request.improvement_confidence,
+                force=request.force,
             )
         except CalibrationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
