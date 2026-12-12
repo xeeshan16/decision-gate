@@ -220,6 +220,8 @@ jobs:
       - name: Build and start API, worker and PostgreSQL
         env:
           DGATE_WORKER_INTERVAL_S: "5"
+          # Exercises the retention step; nothing in a fresh stack is a day old yet.
+          DGATE_RETENTION_DAYS: "1"
         run: docker compose up -d --build
 
       - name: End-to-end test against the stack
@@ -237,6 +239,15 @@ jobs:
           grep -E '^dgate_worker_steps_total\{.*status="activated".*step="refit"' worker-metrics.txt
           # With no new labels between passes, a refresh stores nothing.
           grep -E '^dgate_worker_steps_total\{.*status="unchanged".*step="routing"' worker-metrics.txt
+          # Nor does a refit, once a pass has run after the last label arrived.
+          refit_unchanged='^dgate_worker_steps_total\{question="refund.eligible@v1",status="unchanged",step="refit"'
+          for _ in $(seq 1 12); do
+            grep -qE "$refit_unchanged" worker-metrics.txt && break
+            sleep 5
+            curl -fsS http://localhost:9102/metrics > worker-metrics.txt
+          done
+          grep -E "$refit_unchanged" worker-metrics.txt
+          grep -E '^dgate_worker_steps_total\{.*status="kept".*step="retention"' worker-metrics.txt
 
       - name: Outcomes through a real Kafka broker, with a dead-lettered bad event
         run: |

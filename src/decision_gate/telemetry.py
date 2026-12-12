@@ -235,10 +235,11 @@ class WorkerTelemetry:
             ["question"],
             registry=r,
         )
-        self.rules_pruned = Counter(
-            "dgate_worker_routing_rules_pruned",
-            "Retired routing rules deleted by the retention step.",
-            ["question"],
+        self.history_pruned = Counter(
+            "dgate_worker_history_pruned",
+            "Records deleted by the retention step, by question and history "
+            "(routing_rules, calibrators, drift_checks).",
+            ["question", "history"],
             registry=r,
         )
 
@@ -257,8 +258,10 @@ class WorkerTelemetry:
             if step.step == "drift" and step.status in ("drift", "ok"):
                 # "insufficient" says nothing either way, so the last verdict stands.
                 self.drifting.labels(step.question).set(1 if step.status == "drift" else 0)
-            if step.step == "retention" and step.count:
-                self.rules_pruned.labels(step.question).inc(step.count)
+            if step.step == "retention" and step.pruned:
+                for history, deleted in step.pruned.items():
+                    if deleted:
+                        self.history_pruned.labels(step.question, history).inc(deleted)
 
     def serve(self, port: int, host: str = "127.0.0.1") -> Any:
         """Serve ``/metrics`` from a background thread; returns the server (``shutdown()``)."""

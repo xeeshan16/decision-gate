@@ -23,9 +23,10 @@ if TYPE_CHECKING:
     from decision_gate.questions import QuestionCatalog
     from decision_gate.refit import RefitResult
 
-# Retired routing rules a retention run always keeps per question version, whatever their
-# age: the last few are what you read to see how routing got where it is.
-DEFAULT_KEEP_LAST_RULES = 10
+# Prunable records (retired rules, rejected fits, quiet drift checks) a retention run always
+# keeps per question version, whatever their age: the last few are what you read to see
+# how routing got where it is.
+DEFAULT_KEEP_LAST = 10
 
 app = typer.Typer(
     help="decision-gate: calibrated thresholds and human-in-the-loop routing.",
@@ -152,20 +153,25 @@ def worker(
     ] = 100,
     min_improvement: MinImprovementOption = 0.0,
     improvement_confidence: ImprovementConfidenceOption = 0.0,
-    rule_retention_days: Annotated[
+    retention_days: Annotated[
         float,
         typer.Option(
+            "--retention-days",
+            "--rule-retention-days",
             min=0.0,
-            help="Delete retired routing rules older than this many days at the end of each "
-            "pass; 0 (the default) keeps every rule.",
+            help="At the end of each pass, delete retired routing rules, rejected fits and "
+            "quiet drift checks older than this many days; 0 (the default) keeps everything.",
         ),
     ] = 0.0,
-    rule_keep_last: Annotated[
+    keep_last: Annotated[
         int,
         typer.Option(
-            min=0, help="With --rule-retention-days: newest retired rules always kept per question."
+            "--keep-last",
+            "--rule-keep-last",
+            min=0,
+            help="With --retention-days: newest records of each history always kept per question.",
         ),
-    ] = DEFAULT_KEEP_LAST_RULES,
+    ] = DEFAULT_KEEP_LAST,
     metrics_port: Annotated[
         int | None,
         typer.Option(
@@ -196,7 +202,7 @@ def worker(
     from decision_gate.config import Settings
     from decision_gate.db import make_engine
     from decision_gate.telemetry import WorkerTelemetry
-    from decision_gate.worker import PassReport, RuleRetention, build_worker
+    from decision_gate.worker import PassReport, Retention, build_worker
 
     if once and metrics_port is not None:
         typer.echo("error: --metrics-port needs the loop; a --once pass exits at once", err=True)
@@ -204,9 +210,7 @@ def worker(
     config = _routing_config(routing)
     catalog = _catalog_for_ingest(questions)
     database_url = _database_url(url)
-    retention = (
-        RuleRetention(rule_retention_days, rule_keep_last) if rule_retention_days > 0 else None
-    )
+    retention = Retention(retention_days, keep_last) if retention_days > 0 else None
     telemetry: WorkerTelemetry | None = None
     if metrics_port is not None:  # pragma: no cover - the loop is exercised in unit tests
         telemetry = WorkerTelemetry()
@@ -1436,28 +1440,38 @@ def routing_refresh(
         typer.echo(f"  {rule.reason}")
 
 
+OlderThanDays = Annotated[
+    float,
+    typer.Option(
+        "--older-than-days", min=0.0, help="Delete records created more than this many days ago."
+    ),
+]
+PruneQuestion = Annotated[
+    str | None, typer.Argument(help="Question id. Omit to prune every question.")
+]
+KeepLast = Annotated[
+    int,
+    typer.Option(
+        min=0, help="Always keep this many of the newest prunable records per question version."
+    ),
+]
+DryRun = Annotated[
+    bool, typer.Option("--dry-run", help="Count what would be deleted; delete nothing.")
+]
+
+_PRUNED = {
+    "routing_rules": "retired rules",
+    "calibrators": "rejected fits",
+    "drift_checks": "quiet drift checks",
+}
+
+
 @routing_app.command("prune")
 def routing_prune(
-    older_than_days: Annotated[
-        float,
-        typer.Option(
-            "--older-than-days",
-            min=0.0,
-            help="Delete retired rules created more than this many days ago.",
-        ),
-    ],
-    question: Annotated[
-        str | None, typer.Argument(help="Question id. Omit to prune every question.")
-    ] = None,
-    keep_last: Annotated[
-        int,
-        typer.Option(
-            min=0, help="Always keep this many of the newest retired rules per question version."
-        ),
-    ] = DEFAULT_KEEP_LAST_RULES,
-    dry_run: Annotated[
-        bool, typer.Option("--dry-run", help="Count what would be deleted; delete nothing.")
-    ] = False,
+    older_than_days: OlderThanDays,
+    question: PruneQuestion = None,
+    keep_last: KeepLast = DEFAULT_KEEP_LAST,
+    dry_run: DryRun = False,
     questions: OptionalCatalogPath = None,
     url: DatabaseURL = None,
 ) -> None:
@@ -1467,6 +1481,54 @@ def routing_prune(
     names are always kept. Decisions keep their tier and routing reason; their
     routing_rule_id may then name a deleted rule.
     """
+    _prune_history("routing_rules", older_than_days, question, keep_last, dry_run, questions, url)
+
+
+@calibrators_app.command("prune")
+def calibrators_prune(
+    older_than_days: OlderThanDays,
+    question: PruneQuestion = None,
+    keep_last: KeepLast = DEFAULT_KEEP_LAST,
+    dry_run: DryRun = False,
+    questions: OptionalCatalogPath = None,
+    url: DatabaseURL = None,
+) -> None:
+    """Delete old rejected fits from the calibrator registry.
+
+    Only rejected fits are deleted: they never routed a decision. Active, retired and
+    candidate fits, the newest --keep-last rejected fits, any fit a routing rule names and
+    the newest fit of each question version are always kept.
+    """
+    _prune_history("calibrators", older_than_days, question, keep_last, dry_run, questions, url)
+
+
+@drift_app.command("prune")
+def drift_prune(
+    older_than_days: OlderThanDays,
+    question: PruneQuestion = None,
+    keep_last: KeepLast = DEFAULT_KEEP_LAST,
+    dry_run: DryRun = False,
+    questions: OptionalCatalogPath = None,
+    url: DatabaseURL = None,
+) -> None:
+    """Delete old quiet drift checks.
+
+    A quiet check found no drift, changed nothing and sent no alert. Checks that found
+    drift, acted or alerted, the newest --keep-last quiet checks, any check a routing rule
+    names and the newest check of each question version are always kept.
+    """
+    _prune_history("drift_checks", older_than_days, question, keep_last, dry_run, questions, url)
+
+
+def _prune_history(
+    history: str,
+    older_than_days: float,
+    question: str | None,
+    keep_last: int,
+    dry_run: bool,
+    questions: Path | None,
+    url: str | None,
+) -> None:
     catalog = _catalog_for_ingest(questions)
     targets = list(catalog.questions)
     if question is not None:
@@ -1476,28 +1538,52 @@ def routing_prune(
             raise typer.Exit(code=1)
     before = datetime.now(UTC) - timedelta(days=older_than_days)
     results = asyncio.run(
-        _prune(_database_url(url), targets, before=before, keep_last=keep_last, dry_run=dry_run)
+        _prune(
+            _database_url(url),
+            history,
+            targets,
+            before=before,
+            keep_last=keep_last,
+            dry_run=dry_run,
+        )
     )
     verb = "would delete" if dry_run else "deleted"
     for r in results:
         typer.echo(
-            f"{r.question_key}: {verb} {r.deleted} retired rules created before "
-            f"{before:%Y-%m-%d %H:%M}Z (kept {r.kept_for_drift} named by drift checks, "
+            f"{r.question_key}: {verb} {r.deleted} {_PRUNED[history]} created before "
+            f"{before:%Y-%m-%d %H:%M}Z (kept {r.kept_referenced} still referenced or newest, "
             f"{r.kept_recent} among the newest {keep_last})"
         )
 
 
 async def _prune(
-    database_url: str, targets: list[Any], *, before: datetime, keep_last: int, dry_run: bool
+    database_url: str,
+    history: str,
+    targets: list[Any],
+    *,
+    before: datetime,
+    keep_last: int,
+    dry_run: bool,
 ) -> list[Any]:
     from decision_gate.db import make_engine, make_sessionmaker
-    from decision_gate.db.repository import RoutingRuleRepository
+    from decision_gate.db.repository import (
+        CalibratorRepository,
+        DriftCheckRepository,
+        RoutingRuleRepository,
+    )
 
     engine = make_engine(database_url)
     try:
-        rules = RoutingRuleRepository(make_sessionmaker(engine))
+        sessions = make_sessionmaker(engine)
+        repository: Any = {
+            "routing_rules": RoutingRuleRepository,
+            "calibrators": CalibratorRepository,
+            "drift_checks": DriftCheckRepository,
+        }[history](sessions)
         return [
-            await rules.prune(q.id, q.version, before=before, keep_last=keep_last, dry_run=dry_run)
+            await repository.prune(
+                q.id, q.version, before=before, keep_last=keep_last, dry_run=dry_run
+            )
             for q in targets
         ]
     finally:

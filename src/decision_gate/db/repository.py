@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 from sqlalchemy import and_, case, delete, func, not_, or_, select, update
 from sqlalchemy.exc import IntegrityError
@@ -437,6 +438,59 @@ class CalibratorRepository:
                 ) from exc
             return record
 
+    async def prune(
+        self,
+        question_id: str,
+        question_version: int,
+        *,
+        before: datetime,
+        keep_last: int = 0,
+        dry_run: bool = False,
+    ) -> HistoryPrune:
+        """Delete one question version's rejected fits created before ``before``.
+
+        A rejected fit never routed a decision; it only records that a refit did not win.
+        Active, retired (they routed decisions) and candidate (an operator may still
+        activate one) fits are never deleted. Neither are the ``keep_last`` newest
+        rejected fits, a fit a routing rule names, nor the newest fit of the question
+        version: version numbers continue from it, and the refit job compares its inputs
+        to decide whether anything changed.
+        """
+        async with self._sessions() as session:
+            named = await session.execute(
+                select(RoutingRuleRecord.calibrator_id).where(
+                    RoutingRuleRecord.question_id == question_id,
+                    RoutingRuleRecord.question_version == question_version,
+                    RoutingRuleRecord.calibrator_id.is_not(None),
+                )
+            )
+            newest = await session.scalar(
+                select(CalibratorRecord.id)
+                .where(
+                    CalibratorRecord.question_id == question_id,
+                    CalibratorRecord.question_version == question_version,
+                )
+                .order_by(CalibratorRecord.version.desc())
+                .limit(1)
+            )
+            protected = set(named.scalars())
+            if newest is not None:
+                protected.add(newest)
+            return await _prune(
+                session,
+                "calibrators",
+                CalibratorRecord,
+                question_id=question_id,
+                question_version=question_version,
+                prunable=(CalibratorRecord.status == "rejected",),
+                newest_first=(CalibratorRecord.version.desc(),),
+                created=CalibratorRecord.created_at,
+                protected=protected,
+                before=before,
+                keep_last=keep_last,
+                dry_run=dry_run,
+            )
+
     @staticmethod
     async def _retire_active(session: AsyncSession, question_id: str, version: int) -> None:
         await session.execute(
@@ -456,17 +510,26 @@ def _utc(value: datetime) -> datetime:
     return value if value.tzinfo else value.replace(tzinfo=UTC)
 
 
-@dataclass(frozen=True, slots=True)
-class RulePrune:
-    """What one retention run did (or, with ``dry_run``, would do) to a question version."""
+History = Literal["routing_rules", "calibrators", "drift_checks"]
+HISTORIES: tuple[History, ...] = ("routing_rules", "calibrators", "drift_checks")
+PRUNE_CHUNK = 500
 
+
+@dataclass(frozen=True, slots=True)
+class HistoryPrune:
+    """What one retention run did (or, with ``dry_run``, would do) to one history of one
+    question version: retired routing rules, rejected calibrator fits or quiet drift
+    checks."""
+
+    history: History
     question_id: str
     question_version: int
     deleted: int
-    kept_for_drift: int
-    """Old enough to delete, but named by a drift check."""
+    kept_referenced: int
+    """Old enough to delete, but still needed: named by another record (a drift check, a
+    routing rule), or the newest record of its kind for the question version."""
     kept_recent: int
-    """Old enough to delete, but among the ``keep_last`` newest retired rules."""
+    """Old enough to delete, but among the ``keep_last`` newest prunable records."""
     dry_run: bool
 
     @property
@@ -474,11 +537,64 @@ class RulePrune:
         return f"{self.question_id}@v{self.question_version}"
 
 
+async def _prune(
+    session: AsyncSession,
+    history: History,
+    model: Any,
+    *,
+    question_id: str,
+    question_version: int,
+    prunable: Sequence[Any],
+    newest_first: Sequence[Any],
+    created: Any,
+    protected: set[uuid.UUID | None],
+    before: datetime,
+    keep_last: int,
+    dry_run: bool,
+) -> HistoryPrune:
+    """Delete one question version's ``prunable`` records created before ``before``.
+
+    ``prunable`` are the conditions a record must meet to be deleted (they are applied to
+    the delete itself too, so a record that changed in between is left alone);
+    ``newest_first`` orders them, ``created`` is their time column and ``protected`` the
+    ids that must stay whatever their age. The ``keep_last`` newest prunable records stay
+    too. Deletes run in chunks in the session's transaction, which is committed.
+    """
+    if keep_last < 0:
+        raise ValueError("keep_last must not be negative")
+    cutoff = before if before.tzinfo else before.replace(tzinfo=UTC)
+    where = (
+        model.question_id == question_id,
+        model.question_version == question_version,
+        *prunable,
+    )
+    rows = (
+        await session.execute(select(model.id, created).where(*where).order_by(*newest_first))
+    ).all()
+    old = [record_id for record_id, at in rows[keep_last:] if _utc(at) < cutoff]
+    kept_recent = sum(1 for _, at in rows[:keep_last] if _utc(at) < cutoff)
+    doomed = [record_id for record_id in old if record_id not in protected]
+    if doomed and not dry_run:
+        for start in range(0, len(doomed), PRUNE_CHUNK):
+            await session.execute(
+                delete(model).where(model.id.in_(doomed[start : start + PRUNE_CHUNK]), *where)
+            )
+        await session.commit()
+    return HistoryPrune(
+        history=history,
+        question_id=question_id,
+        question_version=question_version,
+        deleted=len(doomed),
+        kept_referenced=len(old) - len(doomed),
+        kept_recent=kept_recent,
+        dry_run=dry_run,
+    )
+
+
 class RoutingRuleRepository:
     """Routing rules: the thresholds each question version is routed with, kept for audit."""
 
     MAX_ATTEMPTS = 5
-    PRUNE_CHUNK = 500
 
     def __init__(self, sessions: async_sessionmaker[AsyncSession]) -> None:
         self._sessions = sessions
@@ -564,7 +680,7 @@ class RoutingRuleRepository:
         before: datetime,
         keep_last: int = 0,
         dry_run: bool = False,
-    ) -> RulePrune:
+    ) -> HistoryPrune:
         """Delete one question version's retired rules created before ``before``.
 
         Never deleted: the active rule, the ``keep_last`` newest retired rules whatever
@@ -573,53 +689,28 @@ class RoutingRuleRepository:
         Decisions keep their tier, calibrated score and routing reason; only their
         ``routing_rule_id`` may then name a rule that is gone.
         """
-        if keep_last < 0:
-            raise ValueError("keep_last must not be negative")
-        cutoff = before if before.tzinfo else before.replace(tzinfo=UTC)
         async with self._sessions() as session:
-            retired = (
-                await session.execute(
-                    select(RoutingRuleRecord.id, RoutingRuleRecord.created_at)
-                    .where(
-                        RoutingRuleRecord.question_id == question_id,
-                        RoutingRuleRecord.question_version == question_version,
-                        RoutingRuleRecord.status == "retired",
-                    )
-                    .order_by(RoutingRuleRecord.created_at.desc(), RoutingRuleRecord.id)
-                )
-            ).all()
-            old = [
-                rule_id for rule_id, created_at in retired[keep_last:] if _utc(created_at) < cutoff
-            ]
-            kept_recent = sum(
-                1 for _, created_at in retired[:keep_last] if _utc(created_at) < cutoff
-            )
             named = await session.execute(
                 select(DriftCheckRecord.rule_id, DriftCheckRecord.previous_rule_id).where(
                     DriftCheckRecord.question_id == question_id,
                     DriftCheckRecord.question_version == question_version,
                 )
             )
-            referenced = {rule_id for row in named for rule_id in row if rule_id is not None}
-            doomed = [rule_id for rule_id in old if rule_id not in referenced]
-            if doomed and not dry_run:
-                for start in range(0, len(doomed), self.PRUNE_CHUNK):
-                    await session.execute(
-                        delete(RoutingRuleRecord).where(
-                            RoutingRuleRecord.id.in_(doomed[start : start + self.PRUNE_CHUNK]),
-                            # A rule is never re-activated, but be explicit about it.
-                            RoutingRuleRecord.status == "retired",
-                        )
-                    )
-                await session.commit()
-        return RulePrune(
-            question_id=question_id,
-            question_version=question_version,
-            deleted=len(doomed),
-            kept_for_drift=len(old) - len(doomed),
-            kept_recent=kept_recent,
-            dry_run=dry_run,
-        )
+            return await _prune(
+                session,
+                "routing_rules",
+                RoutingRuleRecord,
+                question_id=question_id,
+                question_version=question_version,
+                # A rule is never re-activated, but be explicit about it.
+                prunable=(RoutingRuleRecord.status == "retired",),
+                newest_first=(RoutingRuleRecord.created_at.desc(), RoutingRuleRecord.id),
+                created=RoutingRuleRecord.created_at,
+                protected={rule_id for row in named for rule_id in row if rule_id is not None},
+                before=before,
+                keep_last=keep_last,
+                dry_run=dry_run,
+            )
 
 
 class DriftCheckRepository:
@@ -714,6 +805,63 @@ class DriftCheckRepository:
                     await retry.commit()
                 return check, False
         return check, installed
+
+    async def prune(
+        self,
+        question_id: str,
+        question_version: int,
+        *,
+        before: datetime,
+        keep_last: int = 0,
+        dry_run: bool = False,
+    ) -> HistoryPrune:
+        """Delete one question version's quiet drift checks made before ``before``.
+
+        A quiet check found no drift (``ok`` or ``insufficient``), changed nothing
+        (action ``none``) and needed no alert. Checks that found drift, acted, were
+        skipped or alerted (a recovery alert included) are the drift history and are
+        never deleted. Neither are the ``keep_last`` newest quiet checks, a check a
+        routing rule names, nor the newest check: the next check compares itself with it
+        to decide whether to alert.
+        """
+        async with self._sessions() as session:
+            named = await session.execute(
+                select(RoutingRuleRecord.drift_check_id).where(
+                    RoutingRuleRecord.question_id == question_id,
+                    RoutingRuleRecord.question_version == question_version,
+                    RoutingRuleRecord.drift_check_id.is_not(None),
+                )
+            )
+            latest = await session.scalar(
+                select(DriftCheckRecord.id)
+                .where(
+                    DriftCheckRecord.question_id == question_id,
+                    DriftCheckRecord.question_version == question_version,
+                )
+                .order_by(DriftCheckRecord.checked_at.desc(), DriftCheckRecord.id.desc())
+                .limit(1)
+            )
+            protected = set(named.scalars())
+            if latest is not None:
+                protected.add(latest)
+            return await _prune(
+                session,
+                "drift_checks",
+                DriftCheckRecord,
+                question_id=question_id,
+                question_version=question_version,
+                prunable=(
+                    DriftCheckRecord.status != "drift",
+                    DriftCheckRecord.action == "none",
+                    DriftCheckRecord.alert.is_(None),
+                ),
+                newest_first=(DriftCheckRecord.checked_at.desc(), DriftCheckRecord.id.desc()),
+                created=DriftCheckRecord.checked_at,
+                protected=protected,
+                before=before,
+                keep_last=keep_last,
+                dry_run=dry_run,
+            )
 
     async def set_alert(
         self, check_id: uuid.UUID, *, alert: str, event: str, error: str | None = None

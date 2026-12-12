@@ -26,7 +26,7 @@ from decision_gate.worker import (
     MaintenanceWorker,
     NoLock,
     PassReport,
-    RuleRetention,
+    Retention,
     StepResult,
     build_worker,
     pass_lock,
@@ -387,7 +387,7 @@ def test_a_pass_can_prune_the_rule_history_last(
     run(_insert(database_url, [_retired("refund.eligible", d) for d in (5, 40, 50, 60)]))
 
     report = run(
-        _pass(database_url, example_catalog, routing, retention=RuleRetention(30, keep_last=1))
+        _pass(database_url, example_catalog, routing, retention=Retention(30, keep_last=1))
     )
 
     assert report.errors == []
@@ -399,21 +399,24 @@ def test_a_pass_can_prune_the_rule_history_last(
     # young anyway), and the three older than 30 days go.
     assert (pruned.status, pruned.count) == ("pruned", 3)
     assert pruned.detail == (
-        "deleted 3 retired rules older than 30 days (kept 0 named by drift checks, "
-        "0 among the newest 1)"
+        "deleted 3 retired routing rules, 0 rejected fits and 0 quiet drift checks older "
+        "than 30 days (kept 0 still referenced or newest, 0 among the newest 1 of each)"
     )
+    assert pruned.pruned == {"routing_rules": 3, "calibrators": 0, "drift_checks": 0}
     kept = by_key["retention", "ticket.queue@v1"]
     assert (kept.status, kept.count) == ("kept", 0)
     payload = report.as_dict()["steps"]
     assert payload[-3]["count"] == 3
+    assert payload[-3]["pruned"]["routing_rules"] == 3
     assert "count" not in payload[0]
+    assert "pruned" not in payload[0]
 
 
-def test_retention_needs_the_rule_repository(
+def test_retention_needs_the_history_repositories(
     example_catalog: QuestionCatalog, routing: RoutingConfig
 ) -> None:
-    with pytest.raises(ValueError, match="routing rule repository"):
-        _stub_worker(example_catalog, routing, retention=RuleRetention(30))
+    with pytest.raises(ValueError, match="history repositories"):
+        _stub_worker(example_catalog, routing, retention=Retention(30))
 
 
 def test_worker_cli_retention_and_unchanged_refreshes(
@@ -459,8 +462,15 @@ def test_worker_metrics_record_passes_and_steps() -> None:
         StepResult("drift", "refund.eligible@v1", "drift", "x"),
         StepResult("drift", "ticket.queue@v1", "ok", "x"),
         StepResult("drift", "ticket.handling_minutes@v1", "insufficient", "x"),
-        StepResult("retention", "refund.eligible@v1", "pruned", "x", 7),
-        StepResult("retention", "ticket.queue@v1", "kept", "x", 0),
+        StepResult(
+            "retention",
+            "refund.eligible@v1",
+            "pruned",
+            "x",
+            7,
+            {"routing_rules": 4, "calibrators": 3, "drift_checks": 0},
+        ),
+        StepResult("retention", "ticket.queue@v1", "kept", "x", 0, {"routing_rules": 0}),
         StepResult("refit", "ticket.queue@v1", "error", "boom"),
     ]
 
@@ -489,14 +499,12 @@ def test_worker_metrics_record_passes_and_steps() -> None:
     assert (
         _sample(telemetry, "dgate_worker_drifting", question="ticket.handling_minutes@v1") is None
     )
-    assert (
-        _sample(telemetry, "dgate_worker_routing_rules_pruned_total", question="refund.eligible@v1")
-        == 7
-    )
-    assert (
-        _sample(telemetry, "dgate_worker_routing_rules_pruned_total", question="ticket.queue@v1")
-        is None
-    )
+    pruned = "dgate_worker_history_pruned_total"
+    refund = {"question": "refund.eligible@v1"}
+    assert _sample(telemetry, pruned, **refund, history="routing_rules") == 4
+    assert _sample(telemetry, pruned, **refund, history="calibrators") == 3
+    assert _sample(telemetry, pruned, **refund, history="drift_checks") is None
+    assert _sample(telemetry, pruned, question="ticket.queue@v1", history="routing_rules") is None
 
     # A skipped pass only counts and stamps; the last completed pass's numbers stand.
     skipped = PassReport(started_at=NOW, skipped="another worker is running a pass")

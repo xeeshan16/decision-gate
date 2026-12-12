@@ -9,8 +9,9 @@ Each pass runs these steps over the question catalog:
    and holds the auto tier when the calibrator changed during open drift.
 3. **Check drift** for every monitored question, so a tightening lands on the rule just
    stored rather than being overwritten by a refresh later in the same pass.
-4. **Prune the rule history** (only with a :class:`RuleRetention`): delete retired routing
-   rules past their retention, last, so nothing a drift check just named is touched.
+4. **Prune the history** (only with a :class:`Retention`): delete retired routing rules,
+   rejected calibrator fits and quiet drift checks past their retention, last, so nothing
+   this pass just stored or named is touched.
 
 A refit whose newest fit already used the same labels and options against the calibrator
 active now, and a refresh that selects exactly the active rule again (no new labels, same
@@ -36,7 +37,12 @@ from typing import Any, Protocol
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from decision_gate.db.repository import RoutingRuleRepository
+from decision_gate.db.repository import (
+    CalibratorRepository,
+    DriftCheckRepository,
+    HistoryPrune,
+    RoutingRuleRepository,
+)
 from decision_gate.drift_monitor import DriftMonitor
 from decision_gate.refit import RefitJob
 from decision_gate.routing import RoutingConfig, RoutingRefresher
@@ -92,18 +98,45 @@ def pass_lock(engine: AsyncEngine) -> PassLock:
 
 
 @dataclass(frozen=True, slots=True)
-class RuleRetention:
-    """Delete retired routing rules older than ``days``, keeping the ``keep_last`` newest
-    retired rules per question version and every rule a drift check names."""
+class Retention:
+    """Delete history older than ``days``: retired routing rules, rejected calibrator fits
+    and quiet drift checks. The ``keep_last`` newest of each per question version stay,
+    and so does anything another record still names (see the repositories' ``prune``)."""
 
     days: float
     keep_last: int = 10
 
     def __post_init__(self) -> None:
         if not self.days > 0:
-            raise ValueError("rule retention needs a positive number of days")
+            raise ValueError("retention needs a positive number of days")
         if self.keep_last < 0:
             raise ValueError("keep_last must not be negative")
+
+
+@dataclass(frozen=True, slots=True)
+class Histories:
+    """The three histories a retention step prunes, in this order."""
+
+    rules: RoutingRuleRepository
+    calibrators: CalibratorRepository
+    checks: DriftCheckRepository
+
+    async def prune(
+        self, question_id: str, question_version: int, *, before: datetime, keep_last: int
+    ) -> list[HistoryPrune]:
+        options: dict[str, Any] = {"before": before, "keep_last": keep_last}
+        return [
+            await self.rules.prune(question_id, question_version, **options),
+            await self.calibrators.prune(question_id, question_version, **options),
+            await self.checks.prune(question_id, question_version, **options),
+        ]
+
+
+_HISTORY_NOUNS = {
+    "routing_rules": "retired routing rules",
+    "calibrators": "rejected fits",
+    "drift_checks": "quiet drift checks",
+}
 
 
 @dataclass(slots=True)
@@ -115,11 +148,14 @@ class StepResult:
     """The step's own outcome (e.g. ``activated``, ``refreshed``, ``drift``) or ``error``."""
     detail: str
     count: int | None = None
-    """Rules deleted, for a ``retention`` step."""
+    """Records deleted, for a ``retention`` step."""
+    pruned: dict[str, int] | None = None
+    """Records deleted per history, for a ``retention`` step."""
 
 
-# What a step returns: its status, a one-line detail and an optional count.
-StepOutcome = tuple[str, str, int | None]
+# What a step returns: its status, a one-line detail, an optional count and, for retention,
+# the count per history.
+StepOutcome = tuple[str, str, int | None, dict[str, int] | None]
 
 
 @dataclass(slots=True)
@@ -152,6 +188,7 @@ class PassReport:
                     "status": s.status,
                     "detail": s.detail,
                     **({} if s.count is None else {"count": s.count}),
+                    **({} if s.pruned is None else {"pruned": s.pruned}),
                 }
                 for s in self.steps
             ],
@@ -173,13 +210,13 @@ class MaintenanceWorker:
         monitor: DriftMonitor,
         lock: PassLock | None = None,
         refit_options: dict[str, Any] | None = None,
-        rules: RoutingRuleRepository | None = None,
-        retention: RuleRetention | None = None,
+        histories: Histories | None = None,
+        retention: Retention | None = None,
         clock: Callable[[], datetime] = _utcnow,
     ) -> None:
-        if retention is not None and rules is None:
-            raise ValueError("rule retention needs the routing rule repository")
-        self._rules = rules
+        if retention is not None and histories is None:
+            raise ValueError("retention needs the history repositories")
+        self._histories = histories
         self._retention = retention
         self._questions = list(questions)
         self._routing = routing
@@ -217,16 +254,17 @@ class MaintenanceWorker:
         self, report: PassReport, step: str, q: AnyQuestion, work: Awaitable[StepOutcome]
     ) -> None:
         count: int | None = None
+        pruned: dict[str, int] | None = None
         try:
-            status, detail, count = await work
+            status, detail, count, pruned = await work
         except Exception as exc:  # one question's failure must not stop the pass
             logger.exception("worker %s failed for %s", step, q.key)
             status, detail = "error", f"{type(exc).__name__}: {exc}"
-        report.steps.append(StepResult(step, q.key, status, detail, count))
+        report.steps.append(StepResult(step, q.key, status, detail, count, pruned))
 
     async def _do_refit(self, q: AnyQuestion) -> StepOutcome:
         result = await self._refit.refit(q.id, q.version, **self._refit_options)
-        return result.outcome, result.reason, None
+        return result.outcome, result.reason, None, None
 
     async def _do_refresh(self, q: AnyQuestion) -> StepOutcome:
         result = await self._refresher.refresh(q)
@@ -234,27 +272,31 @@ class MaintenanceWorker:
         auto = "none" if rule.auto_threshold is None else f"{rule.auto_threshold:.4f}"
         verify = "none" if rule.verify_threshold is None else f"{rule.verify_threshold:.4f}"
         status = "unchanged" if result.unchanged else "refreshed"
-        return status, f"auto {auto}, verify {verify}: {rule.reason}", None
+        return status, f"auto {auto}, verify {verify}: {rule.reason}", None, None
 
     async def _do_drift(self, q: AnyQuestion) -> StepOutcome:
         check = await self._monitor.check(q, now=self._clock())
         detail = f"action {check.action}"
         if check.action not in ("none", "skipped") and check.action_reason:
             detail += f": {check.action_reason}"
-        return check.status, detail, None
+        return check.status, detail, None, None
 
-    async def _do_retention(self, q: AnyQuestion, retention: RuleRetention) -> StepOutcome:
-        assert self._rules is not None  # checked in __init__
+    async def _do_retention(self, q: AnyQuestion, retention: Retention) -> StepOutcome:
+        assert self._histories is not None  # checked in __init__
         before = self._clock() - timedelta(days=retention.days)
-        result = await self._rules.prune(
+        results = await self._histories.prune(
             q.id, q.version, before=before, keep_last=retention.keep_last
         )
+        pruned: dict[str, int] = {r.history: r.deleted for r in results}
+        deleted = sum(pruned.values())
+        parts = [f"{r.deleted} {_HISTORY_NOUNS[r.history]}" for r in results]
         detail = (
-            f"deleted {result.deleted} retired rules older than {retention.days:g} days "
-            f"(kept {result.kept_for_drift} named by drift checks, {result.kept_recent} "
-            f"among the newest {retention.keep_last})"
+            f"deleted {', '.join(parts[:-1])} and {parts[-1]} older than {retention.days:g} "
+            f"days (kept {sum(r.kept_referenced for r in results)} still referenced or newest, "
+            f"{sum(r.kept_recent for r in results)} among the newest {retention.keep_last} "
+            "of each)"
         )
-        return ("pruned" if result.deleted else "kept"), detail, result.deleted
+        return ("pruned" if deleted else "kept"), detail, deleted, pruned
 
     async def run_forever(
         self,
@@ -285,17 +327,12 @@ def build_worker(
     *,
     alerter: Any = None,
     refit_options: dict[str, Any] | None = None,
-    retention: RuleRetention | None = None,
+    retention: Retention | None = None,
     clock: Callable[[], datetime] = _utcnow,
 ) -> MaintenanceWorker:
     """Wire the worker to one database, the way ``dgate worker`` runs it."""
     from decision_gate.db import make_sessionmaker
-    from decision_gate.db.repository import (
-        CalibratorRepository,
-        DecisionRepository,
-        DriftCheckRepository,
-        OutcomeRepository,
-    )
+    from decision_gate.db.repository import DecisionRepository, OutcomeRepository
     from decision_gate.selection import GateAnalyzer
 
     sessions = make_sessionmaker(engine)
@@ -322,7 +359,7 @@ def build_worker(
         ),
         lock=pass_lock(engine),
         refit_options=refit_options,
-        rules=rules,
+        histories=Histories(rules, calibrators, checks),
         retention=retention,
         clock=clock,
     )

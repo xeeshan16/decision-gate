@@ -9,14 +9,14 @@ from typing import Any
 import pytest
 from typer.testing import CliRunner
 
-from decision_gate.cli import DEFAULT_KEEP_LAST_RULES
+from decision_gate.cli import DEFAULT_KEEP_LAST
 from decision_gate.cli import app as cli
-from decision_gate.db import make_engine, make_sessionmaker
+from decision_gate.db import make_engine, make_sessionmaker, repository
 from decision_gate.db.models import DriftCheckRecord, RoutingRuleRecord
-from decision_gate.db.repository import RoutingRuleRepository, RulePrune
+from decision_gate.db.repository import HistoryPrune, RoutingRuleRepository
 from decision_gate.questions import QuestionCatalog
 from decision_gate.routing import RoutingConfig, same_rule
-from decision_gate.worker import RuleRetention
+from decision_gate.worker import Retention
 from tests.conftest import EXAMPLES
 from tests.test_refit import _insert, run, seed_fake
 from tests.test_routing import make_client, routing  # noqa: F401 - the fixture
@@ -38,8 +38,8 @@ def _rules(database_url: str, **kwargs: Any) -> list[RoutingRuleRecord]:
     return run(go())
 
 
-def _prune(database_url: str, **kwargs: Any) -> RulePrune:
-    async def go() -> RulePrune:
+def _prune(database_url: str, **kwargs: Any) -> HistoryPrune:
+    async def go() -> HistoryPrune:
         engine = make_engine(database_url)
         try:
             repo = RoutingRuleRepository(make_sessionmaker(engine))
@@ -226,11 +226,11 @@ class TestRetention:
         before = NOW - timedelta(days=30)
 
         dry = _prune(database_url, before=before, dry_run=True)
-        assert (dry.deleted, dry.kept_for_drift, dry.kept_recent, dry.dry_run) == (2, 2, 0, True)
+        assert (dry.deleted, dry.kept_referenced, dry.kept_recent, dry.dry_run) == (2, 2, 0, True)
         assert len(_rules(database_url, question_id=QUESTION)) == 7
 
         result = _prune(database_url, before=before)
-        assert result == RulePrune(QUESTION, 1, 2, 2, 0, False)
+        assert result == HistoryPrune("routing_rules", QUESTION, 1, 2, 2, 0, False)
         assert result.question_key == f"{QUESTION}@v1"
         left = {r.reason for r in _rules(database_url, question_id=QUESTION)}
         assert left == {
@@ -247,7 +247,7 @@ class TestRetention:
     ) -> None:
         # Everything is older than "now + 1 day"; the 3 newest retired rules stay anyway.
         result = _prune(database_url, before=NOW + timedelta(days=1), keep_last=3)
-        assert (result.deleted, result.kept_for_drift, result.kept_recent) == (2, 1, 3)
+        assert (result.deleted, result.kept_referenced, result.kept_recent) == (2, 1, 3)
         left = {r.reason for r in _rules(database_url, question_id=QUESTION)}
         assert history["old"].reason not in left
         assert history["oldest"].reason not in left
@@ -264,7 +264,7 @@ class TestRetention:
     def test_prune_deletes_in_chunks(
         self, database_url: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(RoutingRuleRepository, "PRUNE_CHUNK", 2)
+        monkeypatch.setattr(repository, "PRUNE_CHUNK", 2)
         run(_insert(database_url, [_rule(100 + i) for i in range(5)]))
         assert _prune(database_url, before=NOW).deleted == 5
         assert _rules(database_url) == []
@@ -277,7 +277,7 @@ class TestRetention:
         assert result.exit_code == 0, result.output
         assert f"{QUESTION}@v1: would delete 0 retired rules created before" in result.output
         assert (
-            f"(kept 0 named by drift checks, 6 among the newest {DEFAULT_KEEP_LAST_RULES})"
+            f"(kept 0 still referenced or newest, 6 among the newest {DEFAULT_KEEP_LAST})"
             in result.output
         )
 
@@ -286,7 +286,7 @@ class TestRetention:
         )
         assert result.exit_code == 0, result.output
         assert f"{QUESTION}@v1: would delete 4 retired rules" in result.output
-        assert "(kept 2 named by drift checks, 0 among the newest 0)" in result.output
+        assert "(kept 2 still referenced or newest, 0 among the newest 0)" in result.output
         assert len(_rules(database_url, question_id=QUESTION)) == 7
 
         result = runner.invoke(cli, [*base, "--older-than-days", "0", "--keep-last", "0"])
@@ -301,8 +301,8 @@ class TestRetention:
         assert "unknown question nope" in result.output
 
     def test_retention_options_are_validated(self) -> None:
-        assert RuleRetention(30).keep_last == DEFAULT_KEEP_LAST_RULES
+        assert Retention(30).keep_last == DEFAULT_KEEP_LAST
         with pytest.raises(ValueError, match="positive number of days"):
-            RuleRetention(0)
+            Retention(0)
         with pytest.raises(ValueError, match="keep_last"):
-            RuleRetention(30, keep_last=-1)
+            Retention(30, keep_last=-1)
