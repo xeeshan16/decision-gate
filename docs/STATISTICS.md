@@ -15,7 +15,8 @@ Contents: [the core quantity](#1-the-core-quantity) ·
 [drift](#6-drift-when-the-guarantee-stops-holding) ·
 [shadow comparisons](#7-comparing-two-models) ·
 [what the simulator shows](#8-what-the-simulator-shows) ·
-[limits](#9-what-is-not-guaranteed)
+[label delay](#9-label-delay) ·
+[limits](#10-what-is-not-guaranteed)
 
 ## 1. The core quantity
 
@@ -264,12 +265,74 @@ Regenerate them with:
 uv run dgate simulate run --markdown docs/reports/simulation-seed-7.md --diagrams docs/reports/diagrams
 ```
 
-## 9. What is not guaranteed
+## 9. Label delay
+
+`src/decision_gate/label_delay.py`.
+
+Every estimate above treats the labeled decisions as a sample of the traffic. Labels that
+arrive late break that in a specific way: at any moment, a recent decision carries only
+its fast labels. If the fast and the slow labels have the same error rate at a given
+score, recent decisions are still a fair (smaller) sample. If they do not, recent labeled
+decisions are biased: towards errors when wrong answers are reported first (complaints),
+away from them when errors surface later (chargebacks, audits), which is the case that
+makes an auto threshold look safer than it is.
+
+**Measuring the delay.** The delay of a label is `observed_at` minus the decision time.
+Decisions older than a settle period (default 7 days) are treated as settled, and only
+their labels enter the quantiles, the test and the suggestion: a younger decision could
+contribute only its fast labels and would pull every number towards zero. A label slower
+than the settle period itself is reported as a note, since the settle period then hides
+part of the pipeline. The suggested maturity is the 95th percentile of each outcome
+source's settled delays, the slowest source deciding, rounded up to an hour. Taking it
+per source matters: in the simulator, reviews outnumber delayed outcomes about 40 to 1,
+so the pooled 95th percentile is under four hours, while the outcome feed that labels the
+auto tier takes three days.
+
+**Testing whether late labels differ.** Split the settled labels at a delay `s` (default:
+the median) into early and late. Comparing their error rates directly is confounded:
+early labels mostly come from reviews of low-confidence decisions and late ones from
+outcomes of automated, high-confidence ones, so late labels look better whatever the
+pipeline does. The test therefore stratifies by raw confidence (ten equal-count strata,
+chosen from the scores only) and builds one 2x2 table per stratum `k`: `a_k` late errors,
+`b_k` late correct, `c_k` early errors, `d_k` early correct, `n_k` in all. The
+Cochran-Mantel-Haenszel statistic
+
+`CMH = (|Σ (a_k - E[a_k])| - 1/2)² / Σ Var(a_k)`, with
+`E[a_k] = (a_k + b_k)(a_k + c_k) / n_k` and
+`Var(a_k) = (a_k + b_k)(c_k + d_k)(a_k + c_k)(b_k + d_k) / (n_k² (n_k - 1))`,
+
+is chi-square with one degree of freedom under "at the same score, late labels are as
+often wrong as early ones"; strata without both groups or both outcomes carry no
+information and drop out. The Mantel-Haenszel common odds ratio
+`Σ (a_k d_k / n_k) / Σ (b_k c_k / n_k)` gives the direction: above 1, late labels are
+more often wrong. The test is about the pooled direction; differences that cancel across
+strata are not detected.
+
+In the seed-7 simulation (35 days, no drift), `ticket.queue`'s early labels were 11.2%
+wrong and its late ones 6.4%, but within strata the test found nothing (odds ratio 1.41,
+p = 0.53): the gap was the score difference between the tiers, which is how the
+simulator generates labels.
+
+**Using it.** `label_maturity_hours` on a routing policy makes the routing refresh select
+thresholds (and conformal sets) only on decisions at least that old, and the worker
+refits on the same cutoff. The guarantee of section 4 then applies to settled traffic: a
+sample without the delay bias, but older by the maturity, so it leans more on drift
+monitoring for what changed since. In the default seed-7 run with
+`label_maturity_hours: 72` added to the `defaults` of a copy of
+[examples/routing.yaml](../examples/routing.yaml) (`dgate simulate run -r <copy>`), the day-21 calibrators were fitted on 3,600 labeled decisions instead of
+4,200, and the steady auto tiers erred about as often as in the default run
+(`refund.eligible` 130/2643 in both; `ticket.queue` 88/1843 = 4.8%, 95% CI 3.8%-5.8%,
+against 100/1888 = 5.3%, 4.3%-6.4%). That is one seed with overlapping intervals, and the
+simulator's delay is not informative, so the run shows the cost (fewer, older labels) and
+that nothing breaks, not a benefit. The maturity is for pipelines where the test fires.
+
+## 10. What is not guaranteed
 
 - **Non-i.i.d. labels.** If outcomes arrive only for some kinds of decisions (for example,
   only disputed refunds get a label), every estimate above is biased toward that subset.
   The verify sample exists to keep an unbiased trickle of labels from the auto tier, but
-  it cannot fix labels that are missing for reasons tied to correctness.
+  it cannot fix labels that are missing for reasons tied to correctness. Label maturity
+  (section 9) fixes labels that are *late* for such reasons, not labels that never come.
 - **Wrong labels.** Reviewer mistakes are counted as truth. The simulator's
   `--reviewer-accuracy` shows the effect; decision-gate does not model label noise.
 - **Per-decision coverage.** Conformal sets and thresholds are guarantees on average over

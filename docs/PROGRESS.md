@@ -1110,3 +1110,64 @@ branch coverage; ruff, ruff format and strict mypy clean.
 
 **Next:** the remaining "What I'd do next" items are larger features (promotion on the
 routing tail, a reviewer UI, per-segment calibration, label delay).
+
+## Maintenance (2026-12-14): label delay and label maturity
+
+The "label delay in the guarantees" item from "What I'd do next". Thresholds, conformal
+sets and refits read every labeled decision, but at any moment a recent decision carries
+only its fast labels (reviews within hours, delayed outcomes after days). Nothing measured
+that delay, and nothing could keep the newest, partly labeled decisions out.
+
+**What changed**
+
+- **Label delay report** (`label_delay.py`; `dgate outcomes delay`,
+  `GET /v1/outcomes/delay`). For one question version over a lookback window: label rate
+  and error rate by decision age, delay quantiles over settled decisions (older than a
+  settle period, so young decisions do not pull the delays towards zero), the same per
+  outcome source, and a suggested `label_maturity_hours`: the 95th percentile of each
+  source's delays, the slowest source deciding. Labels slower than the settle period are
+  reported as a note.
+- **Late-label test.** A Cochran-Mantel-Haenszel test (with continuity correction) of
+  late against early labels within equal-count confidence strata, with the
+  Mantel-Haenszel odds ratio for the direction. A plain comparison would mostly measure
+  the score difference between reviewed and automated decisions. Written on numpy, like
+  the rest; the CLI exits `3` when late labels differ.
+- **`label_maturity_hours`** on a routing policy (opt-in): the routing refresh selects
+  auto and verify thresholds and conformal sets only on decisions at least that old, and
+  the worker (and the simulator) refits on the same cutoff. `dgate calibrators refit
+  --label-maturity-hours` and the refit API take it too. The rule's reason names the
+  maturity but not the moving cutoff, and a fit's recorded inputs name the hours, so a
+  pass in which no decision crossed the cutoff is still `unchanged`.
+- **Compatibility.** An unset maturity is left out of the stored policy and its
+  fingerprint, so existing rules stay valid on upgrade (a test pins two fingerprints from
+  before the change), and fits stored earlier still compare as unchanged.
+
+**Checks**
+
+- A 35-day seed-7 simulation (`--drift-days 0`) kept in SQLite: for `ticket.queue`,
+  reviews (4,478 settled labels, p95 3.4 hours) and the simulator's delayed outcomes (110,
+  3 days). The report suggests 72 hours. Early labels were 11.2% wrong and late ones 6.4%,
+  but within strata the test found no difference (odds ratio 1.41, p = 0.53), as expected
+  from how the simulator generates labels. The output is in the guide.
+- The default seed-7 run with `label_maturity_hours: 72` for both questions ran end to
+  end; the day-21 calibrators were fitted on 3,600 labels instead of 4,200, and the steady
+  auto tiers erred about as often as without it (one seed, overlapping intervals, written
+  up in STATISTICS.md section 9). Without a maturity the committed seed-7 report
+  regenerates byte for byte.
+
+**Tests:** the chi-square tail against known quantiles; the CMH statistic and odds ratio
+against a hand computation, and strata without information; score strata; score
+confounding alone not flagged, late labels that are worse (and early ones that are worse)
+flagged; the slowest source setting the suggestion, sparse sources, a pooled fallback;
+cohorts, settled flags, the settle-period note, naive times, option validation; storage
+including unlabeled decisions (SQLite and PostgreSQL); the API (404, 422) and the CLI
+(output, JSON, exit codes 0/2/3). Maturity: unchanged fingerprints, refits that read only
+mature decisions and stay `unchanged` until one crosses the cutoff, an earlier `until`
+winning, invalid values, the refit API and CLI, the routing refresh, `dgate routing check`,
+and the worker taking the policy's maturity (with explicit refit options winning). Full
+suite on SQLite and PostgreSQL 16: 905 passed, 2 skipped, 99.98% line and branch
+coverage; the one line left (the maturity in `dgate routing check`) then got its test.
+Ruff, ruff format and strict mypy clean.
+
+**Next:** the remaining "What I'd do next" items are promotion on the routing tail, a
+reviewer UI and per-segment calibration.

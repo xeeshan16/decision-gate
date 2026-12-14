@@ -13,6 +13,7 @@ statistics behind each step, see [STATISTICS.md](STATISTICS.md).
 
 - [Outcomes](#outcomes)
   - [Kafka](#kafka)
+  - [Label delay](#label-delay)
 - [Calibration metrics](#calibration-metrics)
 - [Calibrators and the refit job](#calibrators-and-the-refit-job)
 - [Thresholds and conformal sets](#thresholds-and-conformal-sets)
@@ -83,6 +84,80 @@ idempotent recording makes redeliveries harmless. Events that can never succeed 
 topic with `dgate-reason`, `dgate-detail` and `dgate-origin` headers, then committed, so
 one bad event cannot block a partition. Anything else (say, the database is down) stops
 the consumer without committing, and the event is redelivered on restart.
+
+### Label delay
+
+Outcomes rarely arrive at once. A reviewer answers in minutes; a chargeback, a reopened
+ticket or a customer reply can take days. So the labels a recent decision already has are
+only the fast ones, and if fast and slow labels disagree (wrong answers reported quickly,
+right ones only confirmed by a later audit, or the other way round), selecting a threshold
+on recent decisions measures the label pipeline, not the model.
+
+`dgate outcomes delay` (or `GET /v1/outcomes/delay?question=...`) measures both. It reads
+every decision of the question version from the last `--lookback-days` (28) and treats
+decisions older than `--settle-hours` (168) as *settled*, their labels complete:
+
+- **age cohorts**: the label rate and error rate by decision age, so you can see where the
+  label rate stops rising;
+- **delay quantiles**, overall and per outcome `source` (delay is `observed_at` minus the
+  decision time), and a **suggested `label_maturity_hours`**: the delay within which
+  `--coverage` (95%) of each source's settled labels arrived, the slowest source deciding.
+  Reviews can outnumber a slow outcome feed many times over, and that slow feed is often
+  the only one labelling the automated decisions an auto threshold is selected on;
+- a **late-label test**: are labels arriving after `--split-hours` (default: the median
+  delay) more or less often wrong than earlier ones *at the same score*? Fast and slow
+  labels usually come from different tiers (reviewers see the low-confidence decisions),
+  so a plain comparison mostly measures the score difference. A Cochran-Mantel-Haenszel
+  test within confidence strata asks the question that matters; the
+  [statistics page](STATISTICS.md#9-label-delay) has the details.
+
+The command exits `3` when the test finds that late labels differ, so a cron job can flag
+it. Real output against a simulation database (`dgate simulate run --drift-days 0`, kept
+with `--database-url`; the simulated days end on 2026-02-09, hence `--at`):
+
+```console
+$ uv run dgate outcomes delay ticket.queue --at 2026-02-09T00:00:00 --lookback-days 35 \
+    --bucket-hours 72 --split-hours 24
+ticket.queue@v1: 7000 decisions in the last 35.0d, 5264 labeled; 5600 settled (older than 7.0d), 4588 of them labeled
+delay (settled labels): p50 1.9h, p90 3.3h, p95 3.5h, p99 3.0d, max 3.0d
+  source review         4478 labels  delay p50   1.9h, p95   3.4h  error rate 11.2%
+  source simulator       110 labels  delay p50   3.0d, p95   3.0d  error rate 6.4%
+age            decisions  labeled  label rate  error rate
+  0m-3.0d            600      292       48.7%       19.5%  (settling)
+  3.0d-6.0d          600      281       46.8%       16.0%  (settling)
+  6.0d-9.0d          600      210       35.0%       14.3%  (settling)
+  9.0d-12.0d         600      166       27.7%       28.9%
+  12.0d-15.0d        600      315       52.5%       15.2%
+  15.0d-18.0d        600      600      100.0%       10.0%
+  ...
+early labels (<= 24.0h): 502/4478 wrong (11.2%); late: 7/110 wrong (6.4%)
+late-label test: no evidence that labels arriving after 24.0h differ from earlier ones at the same score (odds ratio 1.41, p = 0.527 over 9 confidence strata)
+suggested label_maturity_hours: 72
+95% of settled labels from each source arrive within 72h; late labels look like early ones at the same score, so recent decisions' early labels are a fair sample and a maturity is optional
+```
+
+Read it this way: reviewed decisions are labeled within hours and the simulator's delayed
+outcomes after three days, so a maturity of 72 hours waits for both. Early labels look
+much worse than late ones (11.2% against 6.4% wrong), but that is the score difference
+between the tiers: at the same score the test finds no difference, so recent early labels
+are a fair sample and a maturity is optional here. (Decisions older than 14 days are from
+the history phase, when every decision went to a person and was reviewed.)
+
+When the test does find a difference, set the suggestion on the question's routing policy:
+
+```yaml
+questions:
+  refund.eligible:
+    label_maturity_hours: 72   # select and refit only on decisions at least 72 hours old
+```
+
+Threshold selection, verify thresholds and conformal sets then read only decisions made
+at least that long before the refresh, and the worker's refit uses the same cutoff (for
+a refit by hand, `dgate calibrators refit --label-maturity-hours 72` or
+`"label_maturity_hours": 72` in `POST /v1/calibrators/refit`). The cost is
+fresh data: the newest decisions wait before they count. Drift checks still read the
+current window, since their auto-error signal relies on the verify sample's reviews,
+which arrive within hours.
 
 ## Calibration metrics
 
@@ -540,7 +615,9 @@ Reading it honestly:
 Policy fields (all optional): `max_error_rate` (0.05), `confidence` (0.95), `bound`
 (`clopper-pearson`), `min_labeled` (200), `min_accepted` (100), `require_calibrator`
 (true), `verify_max_error_rate` (unset: no verify threshold), `verify_sample_rate` (0.05),
-`conformal_alpha` (unset: no answer sets) and `conformal_method` (`lac`). `defaults` is
+`conformal_alpha` (unset: no answer sets), `conformal_method` (`lac`) and
+`label_maturity_hours` (unset: every labeled decision counts; see
+[label delay](#label-delay)). `defaults` is
 merged into every question's policy; a `default` policy covers questions that are not
 listed (without one they always go to a human). `dgate routing check` validates a file
 against the catalog and flags policies for unknown questions. A running server caches each
@@ -1065,7 +1142,8 @@ pass every `--interval` seconds:
 
 1. **refit** every question version (a fit is activated only if it wins on held-out data;
    `--min-improvement` and `--improvement-confidence` make that stricter, as for
-   `dgate calibrators refit`);
+   `dgate calibrators refit`; a routing policy's `label_maturity_hours` applies to the
+   refit too);
 2. **refresh routing** for every routed question, so thresholds are selected on the newest
    calibrator;
 3. **check drift** for every monitored question, so a tightening lands on the rule just

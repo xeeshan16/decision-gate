@@ -149,6 +149,10 @@ traffic in **shadow mode** and be compared with the primary on the same labeled 
 - `POST /v1/decide` with idempotency keys; PostgreSQL with Alembic migrations.
 - Outcome ingestion over HTTP (single and batch), JSON Lines and Kafka with a dead-letter
   topic.
+- Label delay report: label rate by decision age, delay quantiles per outcome source, a
+  suggested label maturity, and a Cochran-Mantel-Haenszel test of whether late labels
+  differ from early ones at the same score. An opt-in `label_maturity_hours` keeps
+  selection and refits on decisions whose labels have settled.
 - Calibration metrics: ECE with a bootstrap interval, MCE, Brier, log loss, multi-class
   scores and reliability bins, per question version, backend and model.
 - Calibrators (Platt, isotonic, temperature) written from scratch on numpy, with a
@@ -332,6 +336,7 @@ src/decision_gate/
   worker.py             the maintenance loop
   resilience.py, telemetry.py, metrics.py  breaker, rate limits, traces, Prometheus
   ingest.py, kafka.py   outcome ingestion
+  label_delay.py        label delay report, late-label test, label maturity
   db/, migrations/      SQLAlchemy models and Alembic migrations
 tests/                  unit and integration tests (SQLite, and PostgreSQL when configured)
 tests/e2e/              end-to-end test against a running stack
@@ -385,8 +390,6 @@ CI runs on every push:
 - **Per-segment calibration.** The simulator shows the main failure mode: a calibrator fitted
   on one mix of easy and hard items is wrong for another. Calibrating per declared segment
   (customer tier, ticket source) would narrow that gap.
-- **Label delay in the guarantees.** Thresholds assume the labeled decisions represent
-  current traffic; outcomes that arrive days late are weighted the same as fresh ones.
 
 ## License
 
