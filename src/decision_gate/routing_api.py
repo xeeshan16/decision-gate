@@ -122,7 +122,7 @@ def routing_router(
                     question=question.id,
                     question_version=question.version,
                     state=state,
-                    policy=policy.model_dump(mode="json") if policy else None,
+                    policy=policy.stored() if policy else None,
                     policy_fingerprint=policy.fingerprint() if policy else None,
                     rule=RuleOut.from_record(rule) if rule else None,
                 )

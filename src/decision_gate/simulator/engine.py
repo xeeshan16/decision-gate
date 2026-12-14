@@ -327,7 +327,7 @@ class Simulation:
         )
         outcome_service = OutcomeService(self.catalog, decisions, outcomes, clock=clock)
         reviews = ReviewService(self.catalog, ReviewRepository(sessions), sla, clock=clock)
-        refit = RefitJob(outcomes, calibrators)
+        refit = RefitJob(outcomes, calibrators, clock=clock)
         refresher = RoutingRefresher(
             self.routing, analyzer, calibrators, rules, checks, clock=clock
         )
@@ -462,11 +462,14 @@ class Simulation:
     ) -> None:
         for question in self.catalog.questions:
             run = runs[question.id]
+            policy = self.routing.policy_for(question.id)
             result = await refit.refit(
                 question.id,
                 question.version,
                 min_improvement=self.config.min_improvement,
                 improvement_confidence=self.config.improvement_confidence,
+                # As the worker does: a calibrator learns only from settled labels too.
+                label_maturity_hours=policy.label_maturity_hours if policy else None,
             )
             run.events.append(
                 Event(

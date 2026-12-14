@@ -51,6 +51,7 @@ from decision_gate.db.repository import (
     RoutingRuleRepository,
 )
 from decision_gate.drift import DriftConfig, DriftConfigError, parse_drift
+from decision_gate.label_delay import maturity_cutoff
 from decision_gate.questions import Answer, ChoiceQuestion, QuestionCatalog, ScoreQuestion
 from decision_gate.reviews import Clock, as_utc, utc_now
 from decision_gate.selection import AnyQuestion, GateAnalyzer, SelectionError
@@ -116,6 +117,14 @@ class RoutingPolicy(BaseModel):
         "person handles. Choice and predicate questions only.",
     )
     conformal_method: ConformalMethod = "lac"
+    label_maturity_hours: float | None = Field(
+        default=None,
+        gt=0,
+        le=24 * 366,
+        description="Select thresholds and refit only on decisions at least this many hours "
+        "old, so their slow labels have arrived. 'dgate outcomes delay' suggests a value and "
+        "tests whether late labels differ. Unset: every labeled decision counts.",
+    )
 
     @model_validator(mode="after")
     def _check_budgets(self) -> RoutingPolicy:
@@ -129,10 +138,25 @@ class RoutingPolicy(BaseModel):
     def target_precision(self) -> float:
         return 1.0 - self.max_error_rate
 
+    def stored(self) -> dict[str, Any]:
+        """The policy as rules store it and as its fingerprint hashes it.
+
+        Fields added after rules were first stored are left out while unset, so a policy
+        that does not use them keeps its fingerprint (and its rules stay valid) on upgrade.
+        """
+        data = self.model_dump(mode="json")
+        for name in _OPTIONAL_SINCE_RELEASE:
+            if data.get(name) is None:
+                data.pop(name, None)
+        return data
+
     def fingerprint(self) -> str:
         """Stable hash of the policy; a rule is only valid under the policy it was made for."""
-        canonical = json.dumps(self.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+        canonical = json.dumps(self.stored(), sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(canonical.encode()).hexdigest()[:16]
+
+
+_OPTIONAL_SINCE_RELEASE = ("label_maturity_hours",)
 
 
 class RoutingConfig(BaseModel):
@@ -296,7 +320,7 @@ class RoutingRefresher:
             question_id=question.id,
             question_version=question.version,
             policy_fingerprint=policy.fingerprint(),
-            policy=policy.model_dump(mode="json"),
+            policy=policy.stored(),
             labeled=0,
             eligible=0,
             evaluation={},
@@ -308,6 +332,9 @@ class RoutingRefresher:
             rule.reason = "no active calibrator; every decision goes to a human until one is fitted"
             return rule
 
+        # With a label maturity, only decisions old enough for their slow labels to have
+        # arrived are read; younger ones would contribute only their fast labels.
+        until = maturity_cutoff(self._clock(), policy.label_maturity_hours)
         report = await self._analyzer.thresholds(
             question,
             target_precision=policy.target_precision,
@@ -315,12 +342,17 @@ class RoutingRefresher:
             bound=policy.bound,
             min_accepted=policy.min_accepted,
             holdout=0.0,
+            until=until,
         )
         basis = report.basis
         rule.calibrator_id = basis.calibrator.id if basis.calibrator else None
         rule.labeled = basis.labeled
         rule.eligible = basis.selection_count
         scores = basis.score_source
+        if policy.label_maturity_hours is not None:
+            # The hours, not the moving cutoff: a refresh that reads the same decisions
+            # must produce the same rule (see same_rule).
+            scores += f", decisions at least {policy.label_maturity_hours:g}h old"
         notes: list[str] = []
         if rule.eligible < policy.min_labeled:
             rule.reason = (
@@ -346,6 +378,7 @@ class RoutingRefresher:
                 bound=policy.bound,
                 min_accepted=policy.min_accepted,
                 holdout=0.0,
+                until=until,
             )
             assert verify.selection is not None
             threshold = verify.selection.threshold
@@ -364,6 +397,7 @@ class RoutingRefresher:
                     alpha=policy.conformal_alpha,
                     method=policy.conformal_method,
                     holdout=0.0,
+                    until=until,
                 )
             except SelectionError as exc:
                 notes.append(f"answer sets: none ({exc})")

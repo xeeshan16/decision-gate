@@ -1,4 +1,4 @@
-"""Label delay: the report, the late-label test, the API and the CLI."""
+"""Label delay: the report, the late-label test, and label maturity in refits and routing."""
 
 from __future__ import annotations
 
@@ -15,12 +15,15 @@ from typer.testing import CliRunner
 
 from decision_gate.app import create_app
 from decision_gate.backends import FakeBackend
+from decision_gate.calibrators import CalibrationError
 from decision_gate.cli import app as cli
 from decision_gate.config import Settings
 from decision_gate.db import make_engine, make_sessionmaker
 from decision_gate.db.models import DecisionRecord, OutcomeRecord
 from decision_gate.db.repository import (
+    CalibratorRepository,
     OutcomeRepository,
+    RoutingRuleRepository,
 )
 from decision_gate.label_delay import (
     MIN_SETTLED_LABELS,
@@ -37,8 +40,13 @@ from decision_gate.label_delay import (
     score_strata,
 )
 from decision_gate.questions import QuestionCatalog
+from decision_gate.refit import RefitJob
+from decision_gate.reviews import as_utc
+from decision_gate.routing import RoutingPolicy, RoutingRefresher, parse_routing
+from decision_gate.selection import GateAnalyzer
+from decision_gate.worker import build_worker
 from tests.conftest import EXAMPLES
-from tests.test_refit import _insert, run
+from tests.test_refit import BASE, _insert, run, seed_fake
 
 runner = CliRunner()
 NOW = datetime(2026, 11, 30, tzinfo=UTC)
@@ -590,3 +598,222 @@ def test_cli_notes_and_short_delays(sqlite_url: str) -> None:
     assert "note: " in result.output
     assert "raise settle_hours" in result.output
     assert "m, p95" in result.output  # a sub-hour delay is printed in minutes
+
+
+# --- Label maturity in refits and routing ------------------------------------------------
+
+
+def test_policy_fingerprints_do_not_change_while_maturity_is_unset() -> None:
+    # Values from before the field existed: rules stored then must stay valid.
+    assert RoutingPolicy().fingerprint() == "3dff4724f93d273c"
+    assert (
+        RoutingPolicy(max_error_rate=0.1, verify_max_error_rate=0.25).fingerprint()
+        == "48102532e9ca4a31"
+    )
+    assert "label_maturity_hours" not in RoutingPolicy().stored()
+    mature = RoutingPolicy(label_maturity_hours=72)
+    assert mature.stored()["label_maturity_hours"] == 72
+    assert mature.fingerprint() != RoutingPolicy().fingerprint()
+    with pytest.raises(ValueError, match="label_maturity_hours"):
+        RoutingPolicy(label_maturity_hours=0)
+
+
+async def _refit_at(
+    database_url: str, now: datetime, **options: Any
+) -> tuple[Any, CalibratorRepository]:
+    engine = make_engine(database_url)
+    try:
+        sessions = make_sessionmaker(engine)
+        calibrators = CalibratorRepository(sessions)
+        job = RefitJob(OutcomeRepository(sessions), calibrators, clock=lambda: now)
+        return await job.refit("refund.eligible", 1, **options), calibrators
+    finally:
+        await engine.dispose()
+
+
+def test_refit_reads_only_mature_decisions(
+    sqlite_url: str, example_catalog: QuestionCatalog
+) -> None:
+    # 600 decisions one second apart from BASE; with a one-hour maturity at BASE + 1h +
+    # 300s, only the first 300 are old enough.
+    seed_fake(sqlite_url, example_catalog, "refund.eligible", 600)
+    now = BASE + timedelta(hours=1, seconds=299.4)
+    result, _ = run(_refit_at(sqlite_url, now, label_maturity_hours=1.0, min_count=100))
+    assert result.labeled == 300
+    assert result.record is not None
+    assert result.record.evaluation["inputs"]["label_maturity_hours"] == 1.0
+    assert as_utc(result.record.trained_until) < BASE + timedelta(seconds=300)
+
+    # Time passes but no decision crosses the cutoff: nothing new to fit.
+    same, _ = run(
+        _refit_at(sqlite_url, now + timedelta(milliseconds=500), label_maturity_hours=1.0)
+    )
+    assert same.outcome == "unchanged"
+    # An explicit earlier `until` still wins.
+    capped, _ = run(
+        _refit_at(
+            sqlite_url,
+            now,
+            label_maturity_hours=1.0,
+            until=BASE + timedelta(seconds=200),
+            min_count=100,
+        )
+    )
+    assert capped.labeled == 200
+    # Without a maturity every label counts, and the inputs do not name one.
+    full, _ = run(_refit_at(sqlite_url, now, force=True))
+    assert full.labeled == 600
+    assert "label_maturity_hours" not in full.record.evaluation["inputs"]
+
+
+@pytest.mark.parametrize("hours", [0.0, -1.0, math.inf, math.nan])
+def test_refit_rejects_a_bad_maturity(sqlite_url: str, hours: float) -> None:
+    with pytest.raises(CalibrationError, match="label_maturity_hours"):
+        run(_refit_at(sqlite_url, NOW, label_maturity_hours=hours))
+
+
+def test_refit_api_and_cli_take_a_maturity(
+    sqlite_url: str, example_catalog: QuestionCatalog
+) -> None:
+    seed_fake(sqlite_url, example_catalog, "refund.eligible", 600)
+    now = BASE + timedelta(hours=1, seconds=300)
+    app = create_app(
+        Settings(database_url=sqlite_url),
+        catalog=example_catalog,
+        backend=FakeBackend(),
+        clock=lambda: now,
+    )
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/calibrators/refit",
+            json={"question": "refund.eligible", "label_maturity_hours": 1.0},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["labeled"] == 300
+        bad = client.post(
+            "/v1/calibrators/refit",
+            json={"question": "refund.eligible", "label_maturity_hours": 0},
+        )
+        assert bad.status_code == 422
+
+    # The CLI reads the wall clock: every seeded decision is years old, so all count.
+    result = runner.invoke(
+        cli,
+        [
+            "calibrators",
+            "refit",
+            "refund.eligible",
+            "-q",
+            str(EXAMPLES / "questions.yaml"),
+            "--url",
+            sqlite_url,
+            "--label-maturity-hours",
+            "24",
+            "--json",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["results"][0]["labeled"] == 600
+
+
+async def _refresh_at(database_url: str, catalog: QuestionCatalog, now: datetime) -> Any:
+    engine = make_engine(database_url)
+    try:
+        sessions = make_sessionmaker(engine)
+        outcomes, calibrators = OutcomeRepository(sessions), CalibratorRepository(sessions)
+        config = parse_routing(
+            {
+                "questions": {
+                    "refund.eligible": {
+                        "max_error_rate": 0.1,
+                        "min_labeled": 100,
+                        "label_maturity_hours": 1,
+                    }
+                }
+            }
+        )
+        refresher = RoutingRefresher(
+            config,
+            GateAnalyzer(outcomes, calibrators),
+            calibrators,
+            RoutingRuleRepository(sessions),
+            clock=lambda: now,
+        )
+        return await refresher.refresh(catalog.get("refund.eligible"))
+    finally:
+        await engine.dispose()
+
+
+def test_routing_refresh_selects_on_mature_decisions_only(
+    sqlite_url: str, example_catalog: QuestionCatalog
+) -> None:
+    seed_fake(sqlite_url, example_catalog, "refund.eligible", 1200)
+    # `labeled` counts every labeled decision the selection read: those before the cutoff.
+    first, _ = run(_refit_at(sqlite_url, BASE + timedelta(days=1), method="platt"))
+    assert first.outcome == "activated"
+
+    now = BASE + timedelta(hours=1, seconds=599.4)
+    result = run(_refresh_at(sqlite_url, example_catalog, now))
+    rule = result.rule
+    assert not result.unchanged
+    assert rule.labeled == 600
+    assert "decisions at least 1h old" in rule.reason
+    assert rule.policy["label_maturity_hours"] == 1
+
+    again = run(_refresh_at(sqlite_url, example_catalog, now + timedelta(milliseconds=300)))
+    assert again.unchanged
+    later = run(_refresh_at(sqlite_url, example_catalog, now + timedelta(seconds=100)))
+    assert not later.unchanged
+    assert later.rule.labeled == 700
+
+
+def test_worker_refits_with_the_policy_maturity(
+    sqlite_url: str, example_catalog: QuestionCatalog
+) -> None:
+    seed_fake(sqlite_url, example_catalog, "refund.eligible", 600)
+    routing = parse_routing(
+        {"questions": {"refund.eligible": {"min_labeled": 100, "label_maturity_hours": 1}}}
+    )
+    now = BASE + timedelta(hours=1, seconds=300)
+
+    async def one_pass(**kwargs: Any) -> Any:
+        engine = make_engine(sqlite_url)
+        try:
+            gate = build_worker(
+                engine, example_catalog.questions, routing, clock=lambda: now, **kwargs
+            )
+            return await gate.run_once()
+        finally:
+            await engine.dispose()
+
+    report = run(one_pass())
+    assert report.errors == []
+    refit = next(s for s in report.steps if s.step == "refit" and "refund" in s.question)
+    assert refit.status == "activated"
+
+    async def newest() -> Any:
+        engine = make_engine(sqlite_url)
+        try:
+            repository = CalibratorRepository(make_sessionmaker(engine))
+            return (await repository.find(question_id="refund.eligible", limit=1))[0]
+        finally:
+            await engine.dispose()
+
+    record = run(newest())
+    assert record.evaluation["inputs"]["label_maturity_hours"] == 1
+    assert record.train_count + record.holdout_count == 300
+
+    # Refit options set on the worker win over the policy.
+    run(one_pass(refit_options={"label_maturity_hours": 0.5, "force": True}))
+    record = run(newest())
+    assert record.evaluation["inputs"]["label_maturity_hours"] == 0.5
+
+
+def test_routing_check_shows_the_maturity(tmp_path: Any) -> None:
+    path = tmp_path / "routing.yaml"
+    path.write_text("questions:\n  refund.eligible:\n    label_maturity_hours: 72\n")
+    result = runner.invoke(
+        cli, ["routing", "check", str(path), "-q", str(EXAMPLES / "questions.yaml")]
+    )
+    assert result.exit_code == 0, result.output
+    assert "decisions at least 72h old" in result.output

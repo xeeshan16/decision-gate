@@ -340,6 +340,13 @@ class RefitIn(BaseModel):
         description="Fit even when the newest fit already used exactly these labels and "
         "options against the calibrator active now (the result would be a copy of it).",
     )
+    label_maturity_hours: float | None = Field(
+        default=None,
+        gt=0,
+        le=24 * 366,
+        description="Read only decisions at least this many hours old, so their slow labels "
+        "have arrived (GET /v1/outcomes/delay suggests a value). Null: no maturity.",
+    )
 
 
 class RefitOut(BaseModel):
@@ -461,7 +468,7 @@ def create_app(
     outcome_repository = OutcomeRepository(sessions)
     outcome_service = OutcomeService(catalog, repository, outcome_repository, clock=clock)
     calibrator_repository = CalibratorRepository(sessions)
-    refit_job = RefitJob(outcome_repository, calibrator_repository)
+    refit_job = RefitJob(outcome_repository, calibrator_repository, clock=clock)
     rule_repository = RoutingRuleRepository(sessions)
     analyzer = GateAnalyzer(outcome_repository, calibrator_repository)
     router = Router(
@@ -793,6 +800,7 @@ def create_app(
                 min_improvement=request.min_improvement,
                 improvement_confidence=request.improvement_confidence,
                 force=request.force,
+                label_maturity_hours=request.label_maturity_hours,
             )
         except CalibrationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc

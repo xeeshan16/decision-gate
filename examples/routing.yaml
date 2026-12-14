@@ -12,6 +12,8 @@ defaults:
   min_accepted: 100         # a threshold must accept at least this many of them
   verify_sample_rate: 0.05  # 5% of automatable decisions go to verify anyway, for labels
   require_calibrator: true  # route to a human until a calibrator is active
+  # label_maturity_hours: 72  # select and refit only on decisions this old, when late
+  #                           # labels differ from early ones (`dgate outcomes delay`)
 
 # No `default:` policy, so questions not listed below always go to a human.
 

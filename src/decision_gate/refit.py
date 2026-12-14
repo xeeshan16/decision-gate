@@ -2,7 +2,9 @@
 
 For one question version the job:
 
-1. loads every labeled decision (optionally within a decision-time window), oldest first;
+1. loads every labeled decision (optionally within a decision-time window, and with
+   ``label_maturity_hours`` only decisions old enough for their slow labels to have
+   arrived; see :mod:`decision_gate.label_delay`), oldest first;
 2. splits them by time: the oldest ``1 - holdout`` fraction trains, the newest fraction is
    held out. A chronological split is deliberately pessimistic: it measures how well a
    calibrator fitted on the past does on decisions it has never seen, which is how it
@@ -43,7 +45,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from statistics import NormalDist
@@ -63,6 +65,7 @@ from decision_gate.calibrators import (
 )
 from decision_gate.db.models import CalibratorRecord
 from decision_gate.db.repository import CalibratorRepository, LabeledRow, OutcomeRepository
+from decision_gate.label_delay import earlier, maturity_cutoff
 from decision_gate.metrics import calibration_metrics, log_losses
 
 MethodChoice = Literal["auto", "platt", "isotonic", "temperature"]
@@ -84,6 +87,10 @@ _TOLERANCE = 1e-12
 # decisions it mostly memorises noise, so "auto" leaves it out.
 ISOTONIC_MIN_TRAIN = 200
 EVAL_BINS = 10
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
 
 
 def calibration_data(rows: Sequence[LabeledRow]) -> CalibrationData:
@@ -322,9 +329,16 @@ class RefitResult:
 
 
 class RefitJob:
-    def __init__(self, outcomes: OutcomeRepository, calibrators: CalibratorRepository) -> None:
+    def __init__(
+        self,
+        outcomes: OutcomeRepository,
+        calibrators: CalibratorRepository,
+        *,
+        clock: Callable[[], datetime] = _utc_now,
+    ) -> None:
         self._outcomes = outcomes
         self._calibrators = calibrators
+        self._clock = clock
 
     async def refit(
         self,
@@ -340,12 +354,15 @@ class RefitJob:
         min_improvement: float = DEFAULT_MIN_IMPROVEMENT,
         improvement_confidence: float | None = DEFAULT_IMPROVEMENT_CONFIDENCE,
         force: bool = False,
+        label_maturity_hours: float | None = None,
     ) -> RefitResult:
         """Fit, compare and store one question version's calibrator.
 
         Returns ``skipped`` (too few labels), ``unchanged`` (the newest fit already used
         these labels and options against the calibrator active now; unless ``force``) or
-        the stored fit's outcome.
+        the stored fit's outcome. ``label_maturity_hours`` reads only decisions at least
+        that old (an earlier ``until`` still applies), so the newest, still partly
+        labeled decisions neither train nor judge a calibrator.
         """
         if method not in METHOD_CHOICES:
             raise CalibrationError(f"unknown method {method!r}; choose from {METHOD_CHOICES}")
@@ -360,6 +377,11 @@ class RefitJob:
                 "improvement_confidence must be strictly between 0 and 1, or None to compare "
                 "the plain mean improvement"
             )
+        if label_maturity_hours is not None and not (
+            math.isfinite(label_maturity_hours) and label_maturity_hours > 0
+        ):
+            raise CalibrationError("label_maturity_hours must be a positive number of hours")
+        until = earlier(until, maturity_cutoff(self._clock(), label_maturity_hours))
         rows = await self._outcomes.labeled_rows(
             question_id=question_id, question_version=question_version, since=since, until=until
         )
@@ -386,6 +408,11 @@ class RefitJob:
             "improvement_confidence": improvement_confidence,
             "incumbent_id": str(incumbent_record.id) if incumbent_record else None,
         }
+        if label_maturity_hours is not None:
+            # Only when set, so fits stored before the option existed still compare equal.
+            # The moving cutoff itself is not an input: the digest covers the rows it lets
+            # through, so a pass where no decision crossed it is still "unchanged".
+            inputs["label_maturity_hours"] = label_maturity_hours
         if not force:
             newest = await self._calibrators.find(
                 question_id=question_id, question_version=question_version, limit=1

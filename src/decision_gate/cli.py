@@ -996,6 +996,14 @@ def calibrators_refit(
             "--force", help="Fit even when nothing changed since the newest fit (no new labels)."
         ),
     ] = False,
+    label_maturity_hours: Annotated[
+        float | None,
+        typer.Option(
+            min=0.01,
+            help="Read only decisions at least this many hours old, so their slow labels have "
+            "arrived ('dgate outcomes delay' suggests a value).",
+        ),
+    ] = None,
     questions: OptionalCatalogPath = None,
     as_json: Annotated[bool, typer.Option("--json", help="Print JSON instead.")] = False,
     url: DatabaseURL = None,
@@ -1031,6 +1039,7 @@ def calibrators_refit(
         "until": _as_utc(until),
         "activate": activate,
         "force": force,
+        "label_maturity_hours": label_maturity_hours,
         **_improvement_options(min_improvement, improvement_confidence),
     }
 
@@ -1490,6 +1499,8 @@ def _policy_line(policy: Any) -> str:
         line += f", answer sets at {1 - policy.conformal_alpha:.0%} coverage"
     if not policy.require_calibrator:
         line += ", raw confidence allowed"
+    if policy.label_maturity_hours is not None:
+        line += f", decisions at least {policy.label_maturity_hours:g}h old"
     return line
 
 
