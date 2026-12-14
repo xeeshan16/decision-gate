@@ -40,6 +40,7 @@ from decision_gate.db.shadow import ShadowRepository
 from decision_gate.drift_api import drift_router
 from decision_gate.drift_monitor import DriftMonitor
 from decision_gate.gating_api import gating_router
+from decision_gate.label_delay_api import label_delay_router
 from decision_gate.metrics import BinStrategy, ReliabilityBin
 from decision_gate.questions import Answer, QuestionCatalog
 from decision_gate.refit import (
@@ -867,5 +868,6 @@ def create_app(
         )
     )
     app.include_router(drift_router(catalog, monitor, drift_repository, router))
+    app.include_router(label_delay_router(catalog, outcome_repository, clock))
     app.include_router(shadow_router(catalog, shadow_repository, routing, shadow))
     return app

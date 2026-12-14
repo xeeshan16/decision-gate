@@ -20,6 +20,7 @@ from decision_gate.db.models import (
     ReviewItemRecord,
     RoutingRuleRecord,
 )
+from decision_gate.label_delay import TimingRow
 
 UNRESOLVED = ("open", "claimed")
 """Review item statuses that are still in the queue."""
@@ -292,6 +293,49 @@ class OutcomeRepository:
                     answer,
                     created_at,
                 ) in result.all()
+            ]
+
+    async def timing_rows(
+        self,
+        *,
+        question_id: str,
+        question_version: int,
+        since: datetime,
+        until: datetime,
+    ) -> list[TimingRow]:
+        """Every decision of one question version in the window, with its outcome's arrival.
+
+        Unlabeled decisions are included (the label rate is the point), so this reads the
+        decisions table with an outer join, and only the columns the delay report needs.
+        """
+        query = (
+            select(
+                DecisionRecord.created_at,
+                DecisionRecord.confidence,
+                OutcomeRecord.observed_at,
+                OutcomeRecord.correct,
+                OutcomeRecord.source,
+            )
+            .outerjoin(OutcomeRecord, OutcomeRecord.decision_id == DecisionRecord.id)
+            .where(
+                DecisionRecord.question_id == question_id,
+                DecisionRecord.question_version == question_version,
+                DecisionRecord.created_at >= since,
+                DecisionRecord.created_at < until,
+            )
+            .order_by(DecisionRecord.created_at, DecisionRecord.id)
+        )
+        async with self._sessions() as session:
+            result = await session.execute(query)
+            return [
+                TimingRow(
+                    decided_at=created_at,
+                    confidence=float(confidence),
+                    observed_at=observed_at,
+                    correct=None if correct is None else bool(correct),
+                    source=source,
+                )
+                for created_at, confidence, observed_at, correct, source in result.all()
             ]
 
     async def stats(self, question_id: str | None = None) -> list[LabelStats]:

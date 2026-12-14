@@ -485,6 +485,154 @@ def outcomes_consume(
         typer.echo("stopped")
 
 
+def _hours(value: float) -> str:
+    if value < 1.0:
+        return f"{value * 60:.0f}m"
+    return f"{value:.1f}h" if value < 48 else f"{value / 24:.1f}d"
+
+
+def _rate(value: float | None) -> str:
+    return "-" if value is None else f"{value:.1%}"
+
+
+def _print_label_delay(report: Any, show_cohorts: bool) -> None:
+    typer.echo(
+        f"{report.question_key}: {report.decisions} decisions in the last "
+        f"{_hours(report.lookback_hours)}, {report.labeled} labeled; "
+        f"{report.settled_decisions} settled (older than {_hours(report.settle_hours)}), "
+        f"{report.settled_labeled} of them labeled"
+    )
+    if report.delays is not None:
+        d = report.delays
+        typer.echo(
+            f"delay (settled labels): p50 {_hours(d.p50)}, p90 {_hours(d.p90)}, "
+            f"p95 {_hours(d.p95)}, p99 {_hours(d.p99)}, max {_hours(d.max)}"
+        )
+    for s in report.sources:
+        typer.echo(
+            f"  source {s.source:<12} {s.labeled:>6} labels  delay p50 "
+            f"{_hours(s.median_delay_hours):>6}, p{report.coverage * 100:g} "
+            f"{_hours(s.coverage_delay_hours):>6}  error rate {_rate(s.error_rate)}"
+        )
+    if show_cohorts:
+        typer.echo("age            decisions  labeled  label rate  error rate")
+        for c in report.cohorts:
+            if not c.decisions:
+                continue
+            age = f"{_hours(c.start_hours)}-{_hours(c.end_hours)}"
+            mark = "" if c.settled else "  (settling)"
+            typer.echo(
+                f"  {age:<13} {c.decisions:>8} {c.labeled:>8} {_rate(c.label_rate):>11} "
+                f"{_rate(c.error_rate):>11}{mark}"
+            )
+    test = report.test
+    if test is not None:
+        typer.echo(
+            f"early labels (<= {_hours(test.split_hours)}): {test.early.errors}/"
+            f"{test.early.labeled} wrong ({_rate(test.early.error_rate)}); late: "
+            f"{test.late.errors}/{test.late.labeled} wrong ({_rate(test.late.error_rate)})"
+        )
+        typer.echo(f"late-label test: {test.reason}")
+    for note in report.notes:
+        typer.echo(f"note: {note}")
+    suggested = report.suggested_maturity_hours
+    typer.echo(f"suggested label_maturity_hours: {'-' if suggested is None else f'{suggested:g}'}")
+    typer.echo(report.reason)
+
+
+@outcomes_app.command("delay")
+def outcomes_delay(
+    question: Annotated[str, typer.Argument(help="Question id.")],
+    version: Annotated[
+        int | None, typer.Option(min=1, help="Question version (default: latest in catalog).")
+    ] = None,
+    lookback_days: Annotated[
+        float, typer.Option(min=0.01, max=366, help="Read decisions made in this many days.")
+    ] = 28.0,
+    settle_hours: Annotated[
+        float,
+        typer.Option(min=0.01, help="Decisions this old count as settled (labels complete)."),
+    ] = 168.0,
+    bucket_hours: Annotated[
+        float, typer.Option(min=0.01, help="Width of each decision-age cohort.")
+    ] = 24.0,
+    coverage: Annotated[
+        float,
+        typer.Option(min=0.01, max=0.99, help="Share of labels the suggested maturity waits for."),
+    ] = 0.95,
+    split_hours: Annotated[
+        float | None,
+        typer.Option(min=0.0, help="Labels after this delay count as late (default: median)."),
+    ] = None,
+    strata: Annotated[int, typer.Option(min=1, max=100, help="Confidence strata.")] = 10,
+    alpha: Annotated[
+        float, typer.Option(min=0.0001, max=0.5, help="Significance level of the test.")
+    ] = 0.05,
+    at: Annotated[
+        datetime | None,
+        typer.Option(help="Report as of this time (UTC), e.g. for a simulation database."),
+    ] = None,
+    cohorts: Annotated[
+        bool, typer.Option("--cohorts/--no-cohorts", help="Print the age cohorts.")
+    ] = True,
+    questions: OptionalCatalogPath = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Print JSON instead.")] = False,
+    url: DatabaseURL = None,
+) -> None:
+    """How long outcomes take to arrive, and whether late ones differ at the same score.
+
+    Suggests a label_maturity_hours for the routing policy: the delay within which
+    --coverage of the settled labels arrived. A Cochran-Mantel-Haenszel test within
+    confidence strata says whether late labels are more (or less) often errors than early
+    ones; if they are, recent decisions' labels are biased until the late ones arrive.
+    Exits with status 3 when they are.
+    """
+    from decision_gate.db import make_engine, make_sessionmaker
+    from decision_gate.db.repository import OutcomeRepository
+    from decision_gate.label_delay import LabelDelayError, analyze_label_delay, report_dict
+
+    target = _question(question, version, questions)
+    now = _as_utc(at) or datetime.now(UTC)
+
+    async def load() -> list[Any]:
+        engine = make_engine(_database_url(url))
+        try:
+            repository = OutcomeRepository(make_sessionmaker(engine))
+            rows: list[Any] = await repository.timing_rows(
+                question_id=target.id,
+                question_version=target.version,
+                since=now - timedelta(days=lookback_days),
+                until=now,
+            )
+            return rows
+        finally:
+            await engine.dispose()
+
+    try:
+        report = analyze_label_delay(
+            asyncio.run(load()),
+            question_id=target.id,
+            question_version=target.version,
+            now=now,
+            lookback_days=lookback_days,
+            settle_hours=settle_hours,
+            bucket_hours=bucket_hours,
+            coverage=coverage,
+            split_hours=split_hours,
+            strata=strata,
+            alpha=alpha,
+        )
+    except LabelDelayError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    if as_json:
+        typer.echo(json.dumps(report_dict(report), indent=2))
+    else:
+        _print_label_delay(report, cohorts)
+    if report.test is not None and report.test.informative:
+        raise typer.Exit(code=3)
+
+
 async def _calibration_reports(
     database_url: str,
     *,
