@@ -156,7 +156,9 @@ traffic in **shadow mode** and be compared with the primary on the same labeled 
 - Calibration metrics: ECE with a bootstrap interval, MCE, Brier, log loss, multi-class
   scores and reliability bins, per question version, backend and model.
 - Calibrators (Platt, isotonic, temperature) written from scratch on numpy, with a
-  versioned registry, held-out promotion and rollback.
+  versioned registry, held-out promotion and rollback. Promotion can also replay the
+  routing policy on held-out labels and keep the calibrator whose auto tier automates
+  more within the error budget.
 - Threshold selection with precision guarantees, and split-conformal answer sets (LAC,
   APS) for the people who handle the rest.
 - Routing tiers from a per-question policy, stored as audited rules.
@@ -378,12 +380,6 @@ CI runs on every push:
 
 ## What I'd do next
 
-- **Promote calibrators on the routing tail, not only on log loss.** The refit job's
-  paired test and margin are opt-in because, in the seed-7 run, the test kept a calibrator
-  whose auto tier then erred more: log loss averages over every score, while routing lives
-  near the threshold. Comparing candidates on the precision and coverage they would give
-  at a selected threshold (on held-out labels) would make the promotion rule match what
-  it protects.
 - **A reviewer UI.** The queue has a complete API (claim, release, resolve, stats) but no
   front end; a small page per question with the answer set highlighted would make it
   usable by a support team.

@@ -365,11 +365,65 @@ Refit options: `question`, `version` (default: latest in the catalog), `method` 
 `platt`, `isotonic`, `temperature`), `holdout` (fraction, default 0.3), `min_count`
 (default 100), `since`/`until` (decision time), `activate` (default true),
 `min_improvement` (nats, default 0), `improvement_confidence` (default none; `0` turns
-it off on the CLI) and `force` (default false). The CLI adds
+it off on the CLI), `label_maturity_hours`, `promote_on` (`log_loss` or `routing`, see
+below) and `force` (default false). The CLI adds
 `--all` to refit every question version that has labels, which is what a scheduled job
 runs. Hand-worked fixtures, optimality checks and recovery of known distortions are in
 [tests/test_calibrators.py](../tests/test_calibrators.py). `/v1/decide` applies the active calibrator
 through the [routing tiers](#routing-tiers).
+
+### Promotion on the routing tail
+
+Held-out log loss judges a calibrator on every score, but the auto tier only depends on
+the scores around its threshold. With `calibrator_promotion: routing` in a question's
+routing policy (the worker and the simulator read it), or `--promote-on routing`
+(`"promote_on": "routing"` in the API), a refit also replays the policy's threshold
+selection for the new fit and for the active calibrator:
+
+1. each one selects its auto threshold with the policy's own test (budget, confidence,
+   bound, `min_labeled`, `min_accepted`) on the labeled decisions routing would let it
+   use, up to the newer half of the held-out split. A calibrator that can reorder
+   decisions (isotonic, or temperature over three or more labels) cannot select on its
+   own training decisions, so a fresh isotonic fit has only the older half of the
+   held-out split, while one fitted weeks ago also has everything since then;
+2. both thresholds are applied to the newer half of the held-out split, and each
+   decision there counts 1 if it is automated and right, `1 - 1/budget` if it is
+   automated and wrong, and 0 if a person gets it. The mean is the **net coverage**,
+   `coverage * (1 - error_rate / budget)`: automating at exactly the budget is worth
+   nothing, erring above it costs;
+3. the paired difference decides only when it is clear at the policy's `confidence`: a
+   one-sided lower bound above zero promotes the new fit (it must still beat the raw
+   scores on log loss), an upper bound below zero rejects it. Otherwise, and whenever
+   both tiers make the same decisions (always the case for two strictly increasing
+   calibrators, such as Platt with a positive slope), the usual log-loss rule decides and
+   the reason says what the tail found.
+
+With no active calibrator the new fit is compared with the raw scores, or, when the
+policy has `require_calibrator: true` (the default), with a tier that automates nothing.
+Every such fit stores the replay in `evaluation.routing_tail` (each side's threshold, how
+many decisions it was selected on, coverage, errors and net coverage, and the bounds).
+
+On 3,000 labeled `ticket.queue` decisions from the overconfident fake, with a 20% budget
+(`max_error_rate: 0.20` for `ticket.queue` in `loose.yaml`), isotonic regression loses on
+log loss but gives the clearly better auto tier: the active temperature scaler's
+threshold automates 40.4% of the newest 450 decisions at 15.9% wrong, close to the
+budget, while the isotonic one automates 34.9% at 10.8%:
+
+```console
+$ uv run dgate calibrators refit ticket.queue
+ticket.queue@v1              activated  n=3000   temperature held-out log loss 0.5461 beats raw 0.7285  [v1 80744c93-49fb-492f-8c3f-4e0307f3872b]
+$ uv run dgate calibrators refit ticket.queue --method isotonic
+ticket.queue@v1              rejected   n=3000   isotonic held-out log loss 0.5522 does not beat active v1 (temperature) 0.5461  [v2 35553a08-3e5f-49c6-9e01-64efa52f145d]
+$ uv run dgate calibrators refit ticket.queue --method isotonic --promote-on routing -r loose.yaml
+ticket.queue@v1              activated  n=3000   isotonic beats raw on held-out log loss (0.5522 < 0.7285) and routes better than active v1: net coverage 16.0% vs active v1 8.2%, 95% bounds +0.026..+0.130 (isotonic auto >= 0.6909: 34.9% automated, 10.8% wrong (17/157); active v1 auto >= 0.6618: 40.4% automated, 15.9% wrong (29/182))  [v3 2c0cc1a0-2c29-41e9-bb4c-08d7cabc49fd]
+```
+
+It is opt-in, and the bar is high on purpose. Each error costs `1/budget` decisions (20
+at 5%), so a few hundred labeled decisions measure net coverage with a wide interval,
+and once routing is live the labeled decisions are not a random sample of the traffic
+(automated decisions are labeled only through delayed outcomes and the verify sample).
+What it did in the simulator is in
+[STATISTICS.md, section 3](STATISTICS.md#3-calibrators-and-honest-evaluation).
 
 ## Thresholds and conformal sets
 
@@ -615,9 +669,11 @@ Reading it honestly:
 Policy fields (all optional): `max_error_rate` (0.05), `confidence` (0.95), `bound`
 (`clopper-pearson`), `min_labeled` (200), `min_accepted` (100), `require_calibrator`
 (true), `verify_max_error_rate` (unset: no verify threshold), `verify_sample_rate` (0.05),
-`conformal_alpha` (unset: no answer sets), `conformal_method` (`lac`) and
+`conformal_alpha` (unset: no answer sets), `conformal_method` (`lac`),
 `label_maturity_hours` (unset: every labeled decision counts; see
-[label delay](#label-delay)). `defaults` is
+[label delay](#label-delay)) and `calibrator_promotion` (unset or `log_loss`: refits
+promote on held-out log loss; `routing`: on the auto tier this policy would give, see
+[promotion on the routing tail](#promotion-on-the-routing-tail)). `defaults` is
 merged into every question's policy; a `default` policy covers questions that are not
 listed (without one they always go to a human). `dgate routing check` validates a file
 against the catalog and flags policies for unknown questions. A running server caches each
@@ -1056,7 +1112,8 @@ What it shows:
 Options: `--dataset/-d` (repeatable), `--per-day`, `--history-days`, `--steady-days`,
 `--drift-days`, `--seed`, `--overconfidence`, `--reviewer-accuracy`, `--outcome-rate`,
 `--outcome-delay-days`, `--refit-every`, `--min-improvement` and `--improvement-confidence`
-(the refit promotion rule), `--routing` (defaults to the example policies),
+(the refit promotion rule), `--routing` (defaults to the example policies; a policy's
+`calibrator_promotion: routing` applies to the simulated refits),
 `--database-url` (must hold no decisions for the simulated questions; afterwards `dgate
 serve` against it shows the whole history), `--markdown` and `--json`.
 `dgate simulate export refund -n 1000 [--drifted]` prints items as JSON lines (input,
@@ -1142,8 +1199,8 @@ pass every `--interval` seconds:
 
 1. **refit** every question version (a fit is activated only if it wins on held-out data;
    `--min-improvement` and `--improvement-confidence` make that stricter, as for
-   `dgate calibrators refit`; a routing policy's `label_maturity_hours` applies to the
-   refit too);
+   `dgate calibrators refit`; a routing policy's `label_maturity_hours` and
+   `calibrator_promotion` apply to the refit too);
 2. **refresh routing** for every routed question, so thresholds are selected on the newest
    calibrator;
 3. **check drift** for every monitored question, so a tightening lands on the rule just

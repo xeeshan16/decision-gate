@@ -1171,3 +1171,59 @@ Ruff, ruff format and strict mypy clean.
 
 **Next:** the remaining "What I'd do next" items are promotion on the routing tail, a
 reviewer UI and per-segment calibration.
+
+## Maintenance (2026-12-16): promotion on the routing tail
+
+The "promote calibrators on the routing tail" item from "What I'd do next". A refit
+promoted a calibrator on held-out log loss, which averages over every score, while the
+auto tier only depends on the scores near its threshold.
+
+**What changed**
+
+- **Routing-tail replay** (`refit.py`). With a routing tail (a policy's budget,
+  confidence, bound, `min_labeled`, `min_accepted`), the refit replays threshold
+  selection for the new fit and the incumbent with the policy's own fixed-sequence test,
+  each on the labeled decisions routing would let it use: a calibrator that can reorder
+  decisions loses its training decisions, so a fresh isotonic fit selects on only the
+  older half of the held-out split while one fitted weeks ago keeps everything since.
+  Both thresholds are measured on the newer half of the held-out split by net coverage,
+  `coverage * (1 - error_rate / budget)`.
+- **Decision rule.** The paired net-coverage gain overrules log loss only when it is
+  clear at the policy's confidence: a lower bound above zero promotes (the fit must still
+  beat raw on log loss), an upper bound below zero rejects, and otherwise log loss
+  decides and the reason says what the tail found. Without an active calibrator the
+  incumbent is the raw scores, or, under `require_calibrator`, a tier that automates
+  nothing. The replay is stored in `evaluation.routing_tail`, and the rule is part of the
+  fit's recorded inputs, so a changed budget refits.
+- **Surfaces.** `calibrator_promotion: routing` on a routing policy (the worker and the
+  simulator read it; left out of the stored policy and fingerprint while unset, so
+  existing rules stay valid), `dgate calibrators refit --promote-on routing` (with
+  `--routing`; `--all` gives each question its own policy), `"promote_on": "routing"` on
+  `POST /v1/calibrators/refit` (`422` without a policy), and `dgate routing check` shows it.
+
+**What the simulator said, and the design change it forced**
+
+The first version promoted on any positive difference. On seed 1 it rejected the first
+`ticket.queue` calibrator against the raw scores (so nothing was automated for a week,
+since the policy requires a calibrator), then promoted an isotonic fit on a gain well
+inside the noise; steady-phase coverage fell from 64.2% to 12.2%. That led to the clear-
+evidence rule, the "automates nothing" incumbent and the per-side eligible windows. With
+the shipped rule, seeds 7, 1, 2 and 3 ran 40 refits: 10 clear verdicts (all "better"), 9
+inconclusive, 21 ties, one override of log loss (seed 7, day 42, during drift), and auto
+coverage and true error identical to the default runs. The guide has a fake-backend case
+where the two disagree clearly (20% budget: an isotonic fit worse on log loss whose auto
+tier erred 10.8% against 15.9%), and STATISTICS.md section 3 has the numbers.
+
+**Tests:** net coverage pricing; ties for order-preserving maps; better and worse
+rankings; a one-decision gain that is inconclusive at 95% and clear at 60%; an incumbent
+that automates nothing; per-side eligible windows (and `min_labeled` starving a fresh
+fit); clamped and invalid windows; `keeps_order` against routing's rule and `first_after`
+with naive times; policy tails and unchanged fingerprints; the refit job (a monotone
+candidate tying and log loss deciding, a reversed incumbent losing, the eligible windows
+from stored `trained_until`, the tail overruling log loss both ways and an inconclusive
+result deferring, the no-calibrator incumbent, `refit_all` per question); the worker,
+API and CLI. Full suite on SQLite and PostgreSQL 16; ruff, ruff format and strict mypy
+clean.
+
+**Next:** the remaining "What I'd do next" items are a reviewer UI and per-segment
+calibration.

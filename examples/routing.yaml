@@ -14,6 +14,8 @@ defaults:
   require_calibrator: true  # route to a human until a calibrator is active
   # label_maturity_hours: 72  # select and refit only on decisions this old, when late
   #                           # labels differ from early ones (`dgate outcomes delay`)
+  # calibrator_promotion: routing  # refits also compare the auto tiers this policy would
+  #                                # give; a clear difference overrules log loss
 
 # No `default:` policy, so questions not listed below always go to a human.
 

@@ -113,6 +113,52 @@ of a benefit either, so the default stays "strictly better" and the stricter rul
 for teams whose refits churn on noise. `dgate simulate run --improvement-confidence 0.95`
 reproduces the comparison.
 
+**Promotion on the routing tail (opt-in).** `calibrator_promotion: routing` on a routing
+policy measures what the scores are used for. The refit replays the policy's threshold
+selection for the candidate and the incumbent: each selects an auto threshold with the
+fixed-sequence test of section 4 on the labeled decisions routing would let it use (a
+calibrator that can reorder decisions loses its own training decisions, so a fresh
+isotonic fit selects on far fewer than one fitted weeks ago), up to the newer half of the
+held-out split. On that newer half, decision `i` is worth
+
+```
+v_i = 1                 if automated and right
+v_i = 1 - 1/budget      if automated and wrong
+v_i = 0                 if routed to a person
+```
+
+and `mean(v)`, the net coverage, is `coverage * (1 - error_rate / budget)`: zero for a tier
+that errs at exactly the budget, negative above it. The paired difference
+`d_i = v_i(candidate) - v_i(incumbent)` gets a normal-theory interval at the policy's
+`confidence`. A lower bound above zero promotes the candidate (it must still beat the raw
+scores on log loss), an upper bound below zero rejects it, and anything else, including a
+tie (two strictly increasing calibrators always automate the same decisions), leaves the
+decision to the log-loss rule above. Without an active calibrator the incumbent is the
+raw scores, or, under `require_calibrator: true`, a tier that automates nothing.
+
+The bar is high because the measurement is noisy: an error costs `1/budget` decisions (20
+at 5%), and the labeled decisions are not a random sample once routing is live. A first
+version that promoted on any positive difference acted on that noise. On seed 1 it
+rejected the first `ticket.queue` calibrator against the raw scores (net coverage gain
+-0.106, standard error 0.081), so with `require_calibrator` nothing was automated for a
+week. On day 28 it promoted an isotonic fit on a gain well inside the noise (+0.045,
+standard error 0.114) whose live auto tier was much smaller, then rejected the fits log
+loss preferred. Steady-phase coverage fell from 64.2% to 12.2% (true error 4.3% to 1.5%,
+both within the 5% budget).
+
+With the shipped rule, the default simulation (seed 7) and seeds 1-3, both questions, ran
+40 refits with `calibrator_promotion: routing`. The tail was clear 10 times (better each
+time, never worse), inconclusive 9 times and tied 21 times. It overruled log loss once:
+seed 7, `ticket.queue`, day 42, while drift had already suspended the auto tier, an
+isotonic fit 0.0030 nats worse on log loss was promoted with a net-coverage gain of +0.505
+(95% bounds +0.284 to +0.725). The auto tiers' coverage and true error were identical to
+the default runs in all four seeds; the only visible change was seed 7's drift phase,
+where the new calibrator's verify threshold sent 4.3% of drifted decisions to a person
+instead of verify. So in the simulator the rule is safe and rarely changes anything: the
+simulated model's miscalibration is smooth enough that log loss and the auto tier agree.
+Where they clearly disagree, as in the guide's 20%-budget example (an isotonic fit worse
+on log loss whose auto tier erred 10.8% against the incumbent's 15.9%), the tail decides.
+
 A diagram drawn with `dgate calibration diagram` scores the active calibrator on *all*
 labels, including the ones it was fitted on, so it looks better than the held-out numbers;
 those held-out numbers, stored with every fit, are the honest ones. The simulator's
