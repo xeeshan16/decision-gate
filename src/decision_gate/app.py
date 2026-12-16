@@ -347,6 +347,13 @@ class RefitIn(BaseModel):
         description="Read only decisions at least this many hours old, so their slow labels "
         "have arrived (GET /v1/outcomes/delay suggests a value). Null: no maturity.",
     )
+    promote_on: Literal["log_loss", "routing"] = Field(
+        default="log_loss",
+        description="'routing' also replays the question's routing policy (its auto-tier "
+        "budget) on the held-out decisions; a clear difference between the two auto tiers, "
+        "at the policy's confidence, promotes or rejects the fit, and otherwise log loss "
+        "decides. Needs a routing policy for the question.",
+    )
 
 
 class RefitOut(BaseModel):
@@ -775,7 +782,9 @@ def create_app(
         the raw confidences and clears the active calibrator on that held-out data: its
         paired log-loss improvement (or, with ``improvement_confidence``, that
         improvement's lower confidence bound) must exceed ``min_improvement``. Both are
-        waived when the active calibrator no longer beats raw.
+        waived when the active calibrator no longer beats raw. With ``promote_on:
+        routing`` a clear difference in the auto tier the question's routing policy would
+        give overrules that (see ``RoutingPolicy.calibrator_promotion``).
 
         When the newest fit already used exactly these labeled decisions and options
         against the calibrator active now, nothing is fitted or stored and the outcome is
@@ -787,6 +796,15 @@ def create_app(
                 version = catalog.get(request.question).version
             except KeyError as exc:
                 raise HTTPException(status_code=404, detail=str(exc.args[0])) from exc
+        routing_tail = None
+        if request.promote_on == "routing":
+            policy = routing.policy_for(request.question)
+            if policy is None:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"promote_on 'routing' needs a routing policy for {request.question}",
+                )
+            routing_tail = policy.auto_tail()
         try:
             result = await refit_job.refit(
                 request.question,
@@ -801,6 +819,7 @@ def create_app(
                 improvement_confidence=request.improvement_confidence,
                 force=request.force,
                 label_maturity_hours=request.label_maturity_hours,
+                routing_tail=routing_tail,
             )
         except CalibrationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc

@@ -53,6 +53,7 @@ from decision_gate.db.repository import (
 from decision_gate.drift import DriftConfig, DriftConfigError, parse_drift
 from decision_gate.label_delay import maturity_cutoff
 from decision_gate.questions import Answer, ChoiceQuestion, QuestionCatalog, ScoreQuestion
+from decision_gate.refit import RoutingTail
 from decision_gate.reviews import Clock, as_utc, utc_now
 from decision_gate.selection import AnyQuestion, GateAnalyzer, SelectionError
 
@@ -125,6 +126,14 @@ class RoutingPolicy(BaseModel):
         "old, so their slow labels have arrived. 'dgate outcomes delay' suggests a value and "
         "tests whether late labels differ. Unset: every labeled decision counts.",
     )
+    calibrator_promotion: Literal["log_loss", "routing"] | None = Field(
+        default=None,
+        description="How the worker's refits decide whether a new calibrator replaces the "
+        "active one. 'routing' also replays this policy's auto-threshold selection on the "
+        "held-out labels, and lets a clear difference in the resulting auto tiers (at this "
+        "policy's confidence) promote or reject the new fit; otherwise held-out log loss "
+        "decides, as with 'log_loss' (the same as unset).",
+    )
 
     @model_validator(mode="after")
     def _check_budgets(self) -> RoutingPolicy:
@@ -137,6 +146,23 @@ class RoutingPolicy(BaseModel):
     @property
     def target_precision(self) -> float:
         return 1.0 - self.max_error_rate
+
+    def routing_tail(self) -> RoutingTail | None:
+        """The auto-tier rule refits promote on, when ``calibrator_promotion`` is 'routing'."""
+        if self.calibrator_promotion != "routing":
+            return None
+        return self.auto_tail()
+
+    def auto_tail(self) -> RoutingTail:
+        """This policy's auto-tier budget and selection settings, as a refit reads them."""
+        return RoutingTail(
+            max_error_rate=self.max_error_rate,
+            confidence=self.confidence,
+            bound=self.bound,
+            min_labeled=self.min_labeled,
+            min_accepted=self.min_accepted,
+            require_calibrator=self.require_calibrator,
+        )
 
     def stored(self) -> dict[str, Any]:
         """The policy as rules store it and as its fingerprint hashes it.
@@ -156,7 +182,7 @@ class RoutingPolicy(BaseModel):
         return hashlib.sha256(canonical.encode()).hexdigest()[:16]
 
 
-_OPTIONAL_SINCE_RELEASE = ("label_maturity_hours",)
+_OPTIONAL_SINCE_RELEASE = ("label_maturity_hours", "calibrator_promotion")
 
 
 class RoutingConfig(BaseModel):

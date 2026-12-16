@@ -470,6 +470,7 @@ class Simulation:
                 improvement_confidence=self.config.improvement_confidence,
                 # As the worker does: a calibrator learns only from settled labels too.
                 label_maturity_hours=policy.label_maturity_hours if policy else None,
+                routing_tail=policy.routing_tail() if policy else None,
             )
             run.events.append(
                 Event(

@@ -1004,6 +1004,15 @@ def calibrators_refit(
             "arrived ('dgate outcomes delay' suggests a value).",
         ),
     ] = None,
+    promote_on: Annotated[
+        str,
+        typer.Option(
+            help="log_loss, or routing: also replay the question's routing policy, and let a "
+            "clear difference between the auto tiers promote or reject the fit (needs "
+            "--routing or DGATE_ROUTING_FILE).",
+        ),
+    ] = "log_loss",
+    routing: RoutingPath = None,
     questions: OptionalCatalogPath = None,
     as_json: Annotated[bool, typer.Option("--json", help="Print JSON instead.")] = False,
     url: DatabaseURL = None,
@@ -1012,14 +1021,20 @@ def calibrators_refit(
 
     A fit replaces the active calibrator only if its paired held-out log-loss improvement
     exceeds --min-improvement; with --improvement-confidence, its lower confidence bound
-    must. When the newest fit already used the same labels and options against the
-    calibrator active now, nothing is stored ("unchanged"); --force refits anyway.
+    must. With --promote-on routing, a clear difference in the auto tier the question's
+    routing policy would give, replayed on the held-out decisions, overrules that. When
+    the newest fit
+    already used the same labels and options against the calibrator active now, nothing
+    is stored ("unchanged"); --force refits anyway.
     """
     from decision_gate.calibrators import CalibrationError
     from decision_gate.refit import METHOD_CHOICES
 
     if method not in METHOD_CHOICES:
         typer.echo(f"error: --method must be one of {list(METHOD_CHOICES)}", err=True)
+        raise typer.Exit(code=2)
+    if promote_on not in ("log_loss", "routing"):
+        typer.echo("error: --promote-on must be log_loss or routing", err=True)
         raise typer.Exit(code=2)
     if (question is None) == (not refit_all):
         typer.echo("error: give a question id or --all (not both)", err=True)
@@ -1042,10 +1057,23 @@ def calibrators_refit(
         "label_maturity_hours": label_maturity_hours,
         **_improvement_options(min_improvement, improvement_confidence),
     }
+    tail_for: Any = None
+    if promote_on == "routing":
+        config = _routing_config(routing)
+
+        def tail_for(question_id: str) -> Any:
+            policy = config.policy_for(question_id)
+            return None if policy is None else policy.auto_tail()
+
+        if question is not None:
+            if config.policy_for(question) is None:
+                typer.echo(f"error: no routing policy for {question}", err=True)
+                raise typer.Exit(code=2)
+            options["routing_tail"] = tail_for(question)
 
     async def work(job: Any, _calibrators: Any) -> list[RefitResult]:
         if question is None:
-            results: list[RefitResult] = await job.refit_all(**options)
+            results: list[RefitResult] = await job.refit_all(tail_for=tail_for, **options)
             return results
         assert version is not None
         return [await job.refit(question, version, **options)]
@@ -1501,6 +1529,8 @@ def _policy_line(policy: Any) -> str:
         line += ", raw confidence allowed"
     if policy.label_maturity_hours is not None:
         line += f", decisions at least {policy.label_maturity_hours:g}h old"
+    if policy.calibrator_promotion == "routing":
+        line += ", calibrators promoted on the routing tail"
     return line
 
 

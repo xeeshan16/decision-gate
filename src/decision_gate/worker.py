@@ -4,7 +4,8 @@ Each pass runs these steps over the question catalog:
 
 1. **Refit** every question version's calibrator on its labels. A new calibrator is only
    activated when it beats the active one on held-out data. A routing policy's
-   ``label_maturity_hours`` applies here too, unless the refit options set their own.
+   ``label_maturity_hours`` applies here too, unless the refit options set their own, and
+   so does ``calibrator_promotion: routing`` (promote on the policy's auto tier).
 2. **Refresh routing** for every routed question, so thresholds are selected on the
    newest active calibrator. The refresher already keeps any drift tightening in force,
    and holds the auto tier when the calibrator changed during open drift.
@@ -270,6 +271,10 @@ class MaintenanceWorker:
             # The labels a calibrator learns from settle no faster than the ones its
             # thresholds are selected on.
             options.setdefault("label_maturity_hours", policy.label_maturity_hours)
+        tail = policy.routing_tail() if policy is not None else None
+        if tail is not None:
+            # Promote the calibrator whose auto tier this policy would route better on.
+            options.setdefault("routing_tail", tail)
         result = await self._refit.refit(q.id, q.version, **options)
         return result.outcome, result.reason, None, None
 
