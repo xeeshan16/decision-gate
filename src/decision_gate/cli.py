@@ -51,6 +51,8 @@ thresholds_app = typer.Typer(
     help="Select automation thresholds with statistical guarantees.", no_args_is_help=True
 )
 app.add_typer(thresholds_app, name="thresholds")
+segments_app = typer.Typer(help="Declared input segments.", no_args_is_help=True)
+app.add_typer(segments_app, name="segments")
 conformal_app = typer.Typer(
     help="Calibrate conformal prediction sets for choice questions.", no_args_is_help=True
 )
@@ -302,7 +304,10 @@ def questions_check(path: Annotated[Path, typer.Argument(help="Catalog file.")])
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
     for q in catalog.questions:
-        typer.echo(f"{q.key:<32} {q.kind}")
+        line = f"{q.key:<32} {q.kind}"
+        if q.segment_by is not None:
+            line += f"  segments by {q.segment_by.field}: {', '.join(q.segment_by.values)}"
+        typer.echo(line)
     typer.echo(f"{len(catalog.questions)} question(s) OK")
 
 
@@ -672,6 +677,14 @@ def _fmt(value: float | None, spec: str = ".3f") -> str:
     return "-" if value is None else format(value, spec)
 
 
+def _group_value(report: CalibrationReport, field: GroupField) -> str:
+    if field == "backend":
+        return report.backend or ""
+    if field == "model_version":
+        return report.model_version or ""
+    return report.segment or "(none)"
+
+
 def _print_report_table(reports: list[CalibrationReport], group_by: list[GroupField]) -> None:
     group_header = "".join(f" {field:<14}" for field in group_by)
     typer.echo(
@@ -680,10 +693,7 @@ def _print_report_table(reports: list[CalibrationReport], group_by: list[GroupFi
     )
     for r in reports:
         m = r.metrics
-        groups = "".join(
-            f" {(r.backend if field == 'backend' else r.model_version) or '':<14.14}"
-            for field in group_by
-        )
+        groups = "".join(f" {_group_value(r, field):<14.14}" for field in group_by)
         interval = f"{m.ece_interval[0]:.3f}-{m.ece_interval[1]:.3f}" if m.ece_interval else "-"
         typer.echo(
             f"{r.question_key:<28.28}{groups} {m.count:>6} {m.accuracy:>6.3f} "
@@ -692,8 +702,13 @@ def _print_report_table(reports: list[CalibrationReport], group_by: list[GroupFi
         )
 
 
+def _report_parts(report: CalibrationReport) -> tuple[str | None, ...]:
+    segment = None if report.segment is None else report.segment or "(none)"
+    return report.question_key, report.backend, report.model_version, segment
+
+
 def _print_bins(report: CalibrationReport) -> None:
-    label = " ".join(x for x in (report.question_key, report.backend, report.model_version) if x)
+    label = " ".join(x for x in _report_parts(report) if x)
     typer.echo(f"\n{label}: reliability ({report.metrics.strategy} bins)")
     typer.echo(f"  {'bin':<13} {'n':>6} {'conf':>6} {'acc':>6} {'gap':>7}  accuracy")
     for b in report.metrics.bins:
@@ -710,7 +725,7 @@ def calibration_report(
     version: Annotated[int | None, typer.Option(min=1, help="Only this question version.")] = None,
     by: Annotated[
         list[str] | None,
-        typer.Option("--by", help="Also split by 'backend' and/or 'model_version'."),
+        typer.Option("--by", help="Also split by 'backend', 'model_version' and/or 'segment'."),
     ] = None,
     bins: Annotated[int, typer.Option(min=1, max=100, help="Number of bins.")] = 10,
     strategy: Annotated[
@@ -868,6 +883,52 @@ def _as_utc(moment: datetime | None) -> datetime | None:
     if moment is None or moment.tzinfo is not None:
         return moment
     return moment.replace(tzinfo=UTC)
+
+
+@segments_app.command("backfill")
+def segments_backfill(
+    question: Annotated[
+        str | None, typer.Argument(help="Question id. Omit for every question with segments.")
+    ] = None,
+    questions: OptionalCatalogPath = None,
+    url: DatabaseURL = None,
+) -> None:
+    """Fill in the segment of decisions made before their question declared segments.
+
+    Reads the stored inputs (DGATE_STORE_INPUTS, on by default) of every version in the
+    catalog. Segments recorded at decision time are never changed, so it is safe to run
+    again, and to interrupt.
+    """
+    from decision_gate.db import make_engine, make_sessionmaker
+    from decision_gate.db.repository import DecisionRepository
+
+    catalog = _catalog_for_ingest(questions)
+    targets = [
+        q
+        for q in catalog.questions
+        if q.segment_by is not None and (question is None or q.id == question)
+    ]
+    if not targets:
+        which = question or "any question in the catalog"
+        typer.echo(f"error: no segment_by is declared for {which}", err=True)
+        raise typer.Exit(code=1)
+
+    async def work() -> None:
+        engine = make_engine(_database_url(url))
+        try:
+            repository = DecisionRepository(make_sessionmaker(engine))
+            for target in targets:
+                result = await repository.backfill_segments(
+                    target.id, target.version, target.segment_of
+                )
+                line = f"{target.key}: {result.filled} decision(s) given a segment"
+                if result.without_input:
+                    line += f", {result.without_input} left without (their input was not stored)"
+                typer.echo(line)
+        finally:
+            await engine.dispose()
+
+    asyncio.run(work())
 
 
 @app.command("fake-calibrate")

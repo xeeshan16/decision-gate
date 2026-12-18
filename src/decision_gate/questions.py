@@ -14,13 +14,63 @@ from __future__ import annotations
 
 import math
 import re
-from typing import Annotated, Literal
+from collections.abc import Mapping
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 QUESTION_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_.-]{0,62}[a-z0-9]$")
 
 Answer = bool | str | float
+
+OTHER_SEGMENT = "_other"
+"""The segment of an input whose field is missing or holds a value nobody declared."""
+
+
+class SegmentBy(BaseModel):
+    """Which field of the input splits a question's traffic into segments.
+
+    ``field`` is a key of the input, or a dotted path into nested objects
+    (``customer.tier``). ``values`` is the closed list of segments: anything else,
+    including a missing field, is :data:`OTHER_SEGMENT`, so free-form input can never
+    create segments and an unexpected value is visible as such.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    field: str = Field(min_length=1, max_length=200)
+    values: tuple[str, ...] = Field(min_length=1, max_length=64)
+
+    @field_validator("field")
+    @classmethod
+    def _check_field(cls, value: str) -> str:
+        if any(not part.strip() for part in value.split(".")):
+            raise ValueError("field must be a key or a dotted path such as 'customer.tier'")
+        return value
+
+    @field_validator("values")
+    @classmethod
+    def _check_values(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if any(not v.strip() or len(v) > 64 for v in value):
+            raise ValueError("segment values must be 1 to 64 characters")
+        if any(v.startswith("_") for v in value):
+            raise ValueError("segment values must not start with '_' (reserved)")
+        if len(set(value)) != len(value):
+            raise ValueError("segment values must be unique")
+        return value
+
+    def segment_of(self, data: Mapping[str, Any]) -> str:
+        """The segment of one input: a declared value, or :data:`OTHER_SEGMENT`."""
+        current: Any = data
+        for part in self.field.split("."):
+            if not isinstance(current, Mapping) or part not in current:
+                return OTHER_SEGMENT
+            current = current[part]
+        if isinstance(current, bool):
+            current = "true" if current else "false"
+        elif isinstance(current, int):
+            current = str(current)
+        return current if isinstance(current, str) and current in self.values else OTHER_SEGMENT
 
 
 class _QuestionBase(BaseModel):
@@ -30,6 +80,11 @@ class _QuestionBase(BaseModel):
     version: int = Field(default=1, ge=1, description="Bump when the prompt or options change.")
     prompt: str = Field(min_length=1, max_length=4000)
     description: str = ""
+    segment_by: SegmentBy | None = Field(
+        default=None,
+        description="Input field that splits this question's traffic into segments, which are "
+        "calibrated and gated separately. Not part of what the backend is asked.",
+    )
 
     @field_validator("id")
     @classmethod
@@ -45,6 +100,10 @@ class _QuestionBase(BaseModel):
     def key(self) -> str:
         """Identifier of this exact question version, used to key calibrators."""
         return f"{self.id}@v{self.version}"
+
+    def segment_of(self, data: Mapping[str, Any]) -> str | None:
+        """The input's segment, or ``None`` when the question declares none."""
+        return self.segment_by.segment_of(data) if self.segment_by is not None else None
 
 
 class PredicateQuestion(_QuestionBase):

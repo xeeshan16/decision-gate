@@ -213,6 +213,9 @@ class CalibrationReportOut(BaseModel):
     question_version: int
     backend: str | None = Field(description="Null unless grouped by backend.")
     model_version: str | None = Field(description="Null unless grouped by model_version.")
+    segment: str | None = Field(
+        description="Null unless grouped by segment; empty for decisions without one."
+    )
     count: int = Field(description="Labeled decisions in this group.")
     accuracy: float
     mean_confidence: float
@@ -238,6 +241,7 @@ class CalibrationReportOut(BaseModel):
             question_version=report.question_version,
             backend=report.backend,
             model_version=report.model_version,
+            segment=report.segment,
             count=m.count,
             accuracy=m.accuracy,
             mean_confidence=m.mean_confidence,
@@ -395,6 +399,10 @@ class DecisionOut(BaseModel):
         "contains the true answer with the policy's coverage rate."
     )
     routing_rule_id: uuid.UUID | None
+    segment: str | None = Field(
+        description="The input's declared segment ('_other' for an undeclared value); null "
+        "when the question declares none."
+    )
     probabilities: dict[str, float] | None
     backend: str
     model_version: str
@@ -420,6 +428,7 @@ class DecisionOut(BaseModel):
             reason=record.routing_reason,
             answer_set=record.answer_set,
             routing_rule_id=record.routing_rule_id,
+            segment=record.segment,
             probabilities=record.probabilities,
             backend=record.backend,
             model_version=record.model_version,
@@ -745,7 +754,8 @@ def create_app(
         """ECE, MCE, Brier, log loss and reliability bins over labeled decisions.
 
         One report per question version, split further by ``group_by=backend`` and/or
-        ``group_by=model_version``. The time window applies to the decision time.
+        ``group_by=model_version``, or to split by declared segment, ``group_by=segment``.
+        The time window applies to the decision time.
         """
         fields = list(dict.fromkeys(group_by or []))
         rows = await outcome_repository.labeled_rows(

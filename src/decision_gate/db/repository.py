@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -24,6 +24,13 @@ from decision_gate.label_delay import TimingRow
 
 UNRESOLVED = ("open", "claimed")
 """Review item statuses that are still in the queue."""
+
+
+@dataclass(frozen=True, slots=True)
+class SegmentBackfill:
+    filled: int
+    without_input: int
+    """Decisions left without a segment because their input was not stored."""
 
 
 class DecisionRepository:
@@ -82,6 +89,54 @@ class DecisionRepository:
         async with self._sessions() as session:
             result = await session.execute(query)
             return [float(value) for value in result.scalars().all()]
+
+    async def backfill_segments(
+        self,
+        question_id: str,
+        question_version: int,
+        segment_of: Callable[[Mapping[str, Any]], str | None],
+        *,
+        batch: int = 1000,
+    ) -> SegmentBackfill:
+        """Fill in the segment of decisions made before the question declared segments.
+
+        Reads stored inputs in batches and commits each batch, so it can be interrupted
+        and run again. A segment recorded at decision time is never changed, and decisions
+        whose input was not stored cannot be filled in; they are counted.
+        """
+        filled = 0
+        base = (
+            DecisionRecord.question_id == question_id,
+            DecisionRecord.question_version == question_version,
+            DecisionRecord.segment.is_(None),
+        )
+        after: uuid.UUID | None = None
+        missing = 0
+        while True:
+            query = select(DecisionRecord.id, DecisionRecord.input).where(*base)
+            if after is not None:
+                query = query.where(DecisionRecord.id > after)
+            async with self._sessions() as session:
+                rows = (await session.execute(query.order_by(DecisionRecord.id).limit(batch))).all()
+                if not rows:
+                    return SegmentBackfill(filled=filled, without_input=missing)
+                by_segment: dict[str, list[uuid.UUID]] = {}
+                for decision_id, data in rows:
+                    segment = segment_of(data) if isinstance(data, dict) else None
+                    if segment is None:
+                        missing += 1
+                    else:
+                        by_segment.setdefault(segment, []).append(decision_id)
+                for segment, ids in by_segment.items():
+                    await session.execute(
+                        update(DecisionRecord)
+                        .where(DecisionRecord.id.in_(ids), DecisionRecord.segment.is_(None))
+                        .values(segment=segment)
+                        .execution_options(synchronize_session=False)
+                    )
+                    filled += len(ids)
+                await session.commit()
+            after = rows[-1].id
 
     async def window_counts(
         self, question_id: str, question_version: int, *, since: datetime, until: datetime
@@ -147,6 +202,8 @@ class LabeledRow:
     answer: Any = None
     created_at: datetime | None = None
     """Decision time, so jobs can split labeled data chronologically."""
+    segment: str | None = None
+    """The declared segment; ``None`` when the question had none at decision time."""
 
 
 class OutcomeRepository:
@@ -249,6 +306,7 @@ class OutcomeRepository:
                 OutcomeRecord.outcome,
                 DecisionRecord.answer,
                 DecisionRecord.created_at,
+                DecisionRecord.segment,
             )
             .join(OutcomeRecord, OutcomeRecord.decision_id == DecisionRecord.id)
             .order_by(
@@ -280,6 +338,7 @@ class OutcomeRepository:
                     outcome=outcome,
                     answer=answer,
                     created_at=created_at,
+                    segment=segment,
                 )
                 for (
                     qid,
@@ -292,6 +351,7 @@ class OutcomeRepository:
                     outcome,
                     answer,
                     created_at,
+                    segment,
                 ) in result.all()
             ]
 

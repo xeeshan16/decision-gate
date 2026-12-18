@@ -119,6 +119,7 @@ class DecisionService:
             latency_ms = (time.perf_counter() - started) * 1000.0
 
         decision_id = self._new_id()
+        segment = question.segment_of(data)
         record = DecisionRecord(
             id=decision_id,
             idempotency_key=idempotency_key,
@@ -133,6 +134,7 @@ class DecisionService:
             model_version=raw.model_version,
             latency_ms=latency_ms,
             created_at=_utc(self._clock()),
+            segment=segment,
         )
         if self._router is not None:
             with tracer.start_as_current_span("dgate.route"):

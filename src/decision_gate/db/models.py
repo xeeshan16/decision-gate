@@ -68,6 +68,9 @@ class DecisionRecord(Base):
     answer_set: Mapped[list[Any] | None] = mapped_column(JSONType)
     calibrator_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
     routing_rule_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+    segment: Mapped[str | None] = mapped_column(String(64))
+    """The input's declared segment at decision time (the input itself may not be stored).
+    Null when the question declared no segments then."""
 
     __table_args__ = (
         # Calibration and drift jobs scan one question version over a time window.

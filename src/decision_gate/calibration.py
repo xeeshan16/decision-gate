@@ -2,7 +2,9 @@
 
 Calibration is always measured per question *version* (a new prompt or option set is a
 new model as far as calibration goes). Reports can be split further by ``backend`` and
-``model_version``, which is how a team compares a new model or prompt against the old one.
+``model_version``, which is how a team compares a new model or prompt against the old one,
+and by declared ``segment``, which shows whether one confidence score means the same thing
+for every kind of input.
 """
 
 from __future__ import annotations
@@ -18,7 +20,7 @@ from decision_gate.backends.base import answer_key
 from decision_gate.db.repository import LabeledRow
 from decision_gate.metrics import BinStrategy, CalibrationMetrics, calibration_metrics
 
-GroupField = Literal["backend", "model_version"]
+GroupField = Literal["backend", "model_version", "segment"]
 GROUP_FIELDS: tuple[GroupField, ...] = get_args(GroupField)
 
 
@@ -32,18 +34,21 @@ class CalibrationReport:
     """Set when the report is split by backend, otherwise ``None`` (all backends)."""
     model_version: str | None
     metrics: CalibrationMetrics
+    segment: str | None = None
+    """Set when the report is split by segment; ``""`` collects decisions without one."""
 
     @property
     def question_key(self) -> str:
         return f"{self.question_id}@v{self.question_version}"
 
 
-def _group_key(row: LabeledRow, group_by: Sequence[GroupField]) -> tuple[str, int, str, str]:
+def _group_key(row: LabeledRow, group_by: Sequence[GroupField]) -> tuple[str, int, str, str, str]:
     return (
         row.question_id,
         row.question_version,
         row.backend if "backend" in group_by else "",
         row.model_version if "model_version" in group_by else "",
+        (row.segment or "") if "segment" in group_by else "",
     )
 
 
@@ -86,7 +91,7 @@ def build_reports(
         raise ValueError("min_count must be at least 1")
     ordered = sorted(rows, key=lambda row: _group_key(row, group_by))
     reports: list[CalibrationReport] = []
-    for (qid, version, backend, model_version), members in groupby(
+    for (qid, version, backend, model_version, segment), members in groupby(
         ordered, key=lambda row: _group_key(row, group_by)
     ):
         group = list(members)
@@ -110,6 +115,7 @@ def build_reports(
                 backend=backend if "backend" in group_by else None,
                 model_version=model_version if "model_version" in group_by else None,
                 metrics=metrics,
+                segment=segment if "segment" in group_by else None,
             )
         )
     return reports
