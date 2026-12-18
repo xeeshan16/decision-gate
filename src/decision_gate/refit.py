@@ -9,13 +9,16 @@ For one question version the job:
    held out. A chronological split is deliberately pessimistic: it measures how well a
    calibrator fitted on the past does on decisions it has never seen, which is how it
    will be used;
-3. fits every candidate method on the training split and scores each, the raw scores and
-   the currently active calibrator on the held-out split (ECE, Brier, log loss);
+3. fits every candidate method on the training split (for a question with declared
+   segments also ``segmented``: the best of the others plus a correction per segment)
+   and scores each, the raw scores and the currently active calibrator on the held-out
+   split (ECE, Brier, log loss);
 4. picks the candidate with the lowest held-out log loss (a proper scoring rule; Brier
-   breaks ties) and stores it. It becomes ``active`` only if it beats the raw scores and
-   clears the incumbent (the active calibrator, or the raw scores when none is active) on
-   that same held-out data; otherwise it is stored as ``rejected`` (or ``candidate`` when
-   activation was not requested) with the reason.
+   breaks ties; ``segmented`` must beat the best pooled one clearly, with 95% confidence
+   on the paired difference) and stores it. It becomes ``active`` only if it beats the
+   raw scores and clears the incumbent (the active calibrator, or the raw scores when none
+   is active) on that same held-out data; otherwise it is stored as ``rejected`` (or
+   ``candidate`` when activation was not requested) with the reason.
 
 "Clears the incumbent" is a paired comparison, stored with every fit. On each held-out
 decision the job takes the incumbent's log loss minus the candidate's. By default the
@@ -79,12 +82,15 @@ from decision_gate.backends.base import answer_key
 from decision_gate.bounds import BOUND_METHODS, BoundMethod
 from decision_gate.calibrators import (
     METHODS,
+    SEGMENT_MIN_TRAIN,
     AnyCalibrator,
     CalibrationData,
     CalibrationError,
     Method,
     PlattCalibrator,
+    SegmentedCalibrator,
     TemperatureScaler,
+    correctable_segments,
     fit_calibrator,
     load_calibrator,
 )
@@ -94,7 +100,7 @@ from decision_gate.label_delay import earlier, maturity_cutoff
 from decision_gate.metrics import calibration_metrics, log_losses
 from decision_gate.thresholds import DEFAULT_CONFIDENCE, DEFAULT_MIN_ACCEPTED, select_threshold
 
-MethodChoice = Literal["auto", "platt", "isotonic", "temperature"]
+MethodChoice = Literal["auto", "platt", "isotonic", "temperature", "segmented"]
 METHOD_CHOICES: tuple[MethodChoice, ...] = get_args(MethodChoice)
 RefitOutcome = Literal["activated", "candidate", "rejected", "skipped", "unchanged"]
 
@@ -113,6 +119,11 @@ _TOLERANCE = 1e-12
 # decisions it mostly memorises noise, so "auto" leaves it out.
 ISOTONIC_MIN_TRAIN = 200
 EVAL_BINS = 10
+# "auto" takes per-segment corrections only when their paired held-out gain over the best
+# pooled candidate is clear at this confidence. On "whichever has the lower log loss", a
+# segment that says nothing about correctness still won 25-32% of simulated refits
+# (docs/STATISTICS.md, section 10).
+SEGMENTED_CONFIDENCE = 0.95
 
 
 def _utc_now() -> datetime:
@@ -123,6 +134,7 @@ def calibration_data(rows: Sequence[LabeledRow]) -> CalibrationData:
     """Arrays for the calibrators. Distributions are kept only if every row has one."""
     confidences = np.array([row.confidence for row in rows], dtype=np.float64)
     correct = np.array([float(row.correct) for row in rows], dtype=np.float64)
+    segments = tuple(row.segment for row in rows) if any(r.segment for r in rows) else None
     if rows and all(
         row.probabilities is not None
         and isinstance(row.outcome, bool | str)
@@ -135,8 +147,9 @@ def calibration_data(rows: Sequence[LabeledRow]) -> CalibrationData:
             distributions=tuple(row.probabilities or {} for row in rows),
             answers=tuple(answer_key(row.answer) for row in rows),
             truths=tuple(answer_key(row.outcome) for row in rows),
+            segments=segments,
         )
-    return CalibrationData(confidences, correct)
+    return CalibrationData(confidences, correct, segments=segments)
 
 
 def labels_digest(rows: Sequence[LabeledRow]) -> str:
@@ -159,6 +172,9 @@ def labels_digest(rows: Sequence[LabeledRow]) -> str:
             row.answer,
             row.outcome,
         ]
+        if row.segment is not None:
+            # Only when set, so digests stored before segments existed still compare equal.
+            item.append(row.segment)
         digest.update(json.dumps(item, sort_keys=True, separators=(",", ":")).encode())
         digest.update(b"\n")
     return digest.hexdigest()
@@ -194,6 +210,14 @@ def score(predicted: np.ndarray, correct: np.ndarray) -> dict[str, float]:
 
 
 def candidate_methods(choice: MethodChoice, train: CalibrationData) -> list[Method]:
+    """The methods to fit. ``segmented`` comes on top of the best of the pooled ones."""
+    if choice == "segmented":
+        if not correctable_segments(train):
+            raise CalibrationError(
+                "segmented calibration needs a question that declares segments (segment_by) "
+                f"and at least {SEGMENT_MIN_TRAIN} labeled training decisions in one of them"
+            )
+        return candidate_methods("auto", train)
     if choice != "auto":
         if choice == "temperature" and not train.has_distributions:
             raise CalibrationError(
@@ -206,6 +230,8 @@ def candidate_methods(choice: MethodChoice, train: CalibrationData) -> list[Meth
         methods.append("isotonic")
     if train.has_distributions:
         methods.append("temperature")
+    if correctable_segments(train):
+        methods.append("segmented")
     return methods
 
 
@@ -509,7 +535,8 @@ def keeps_order(calibrator: AnyCalibrator, data: CalibrationData) -> bool:
     The same rule as :func:`decision_gate.selection.reuses_training_data`: a strictly
     increasing map (Platt with a positive slope, temperature scaling over two labels)
     accepts exactly the decisions the raw scores would. Here the number of labels is read
-    from the decisions' distributions, since a refit has no question object.
+    from the decisions' distributions, since a refit has no question object. A segmented
+    calibrator maps each segment differently, so it never keeps the order.
     """
     if isinstance(calibrator, PlattCalibrator):
         return calibrator.a > 0.0
@@ -767,11 +794,29 @@ class RefitJob:
         raw = score(test.confidences, test.correct)
         fitted: dict[Method, AnyCalibrator] = {}
         scores: dict[str, dict[str, float]] = {}
+
+        def rank(name: Method) -> tuple[float, float]:
+            return scores[name]["log_loss"], scores[name]["brier"]
+
         for name in methods:
-            calibrator = fit_calibrator(name, train)
-            fitted[name] = calibrator
-            scores[name] = score(calibrator.predict(test), test.correct)
-        best = min(methods, key=lambda name: (scores[name]["log_loss"], scores[name]["brier"]))
+            if name != "segmented":
+                fitted[name] = fit_calibrator(name, train)
+                scores[name] = score(fitted[name].predict(test), test.correct)
+        best: Method = min(fitted, key=rank)
+        segment_gain: dict[str, Any] | None = None
+        if "segmented" in methods:
+            pooled = fitted[best]
+            assert not isinstance(pooled, SegmentedCalibrator)
+            segmented = SegmentedCalibrator.fit(train, pooled=pooled)
+            predicted = segmented.predict(test)
+            fitted["segmented"] = segmented
+            scores["segmented"] = score(predicted, test.correct)
+            gain = compare_with_incumbent(
+                predicted, pooled.predict(test), test.correct, confidence=SEGMENTED_CONFIDENCE
+            )
+            segment_gain = {"pooled": best, **gain.as_dict()}
+            if method == "segmented" or gain.cleared:
+                best = "segmented"
 
         incumbent: dict[str, Any] | None = None
         comparison: Comparison | None = None
@@ -901,6 +946,7 @@ class RefitJob:
                 "incumbent": incumbent,
                 "comparison": {"against": compared_with, **comparison.as_dict()},
                 **({"routing_tail": tail.as_dict()} if tail is not None else {}),
+                **({"segments": segment_gain} if segment_gain is not None else {}),
                 "inputs": inputs,
             },
         )

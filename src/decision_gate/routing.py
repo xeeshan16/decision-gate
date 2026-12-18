@@ -13,6 +13,10 @@ Every decision lands in one of three tiers:
   no policy, no calibrator yet, too few labels, a rule selected under a different policy
   or calibrator, or a score below every threshold.
 
+For a question that declares segments, ``min_segment_labeled`` also asks for evidence about
+the *kind* of input: a decision that clears the auto threshold still goes to ``verify``
+while its segment has too few labels, or its labels say it errs above the budget.
+
 The policy (error budget, confidence, minimum sample sizes, sampling rate) is
 configuration, kept in a YAML file. The thresholds are *data*: a refresh job selects
 them from labeled decisions with the fixed-sequence test in :mod:`decision_gate.thresholds`
@@ -134,6 +138,14 @@ class RoutingPolicy(BaseModel):
         "policy's confidence) promote or reject the new fit; otherwise held-out log loss "
         "decides, as with 'log_loss' (the same as unset).",
     )
+    min_segment_labeled: int | None = Field(
+        default=None,
+        ge=1,
+        description="For questions that declare segments (segment_by): automate a segment "
+        "only with at least this many eligible labeled decisions of its own and no evidence "
+        "that it errs above the budget. Its other decisions that clear the auto threshold "
+        "go to verify, which labels them. Unset: segments are not gated.",
+    )
 
     @model_validator(mode="after")
     def _check_budgets(self) -> RoutingPolicy:
@@ -182,7 +194,11 @@ class RoutingPolicy(BaseModel):
         return hashlib.sha256(canonical.encode()).hexdigest()[:16]
 
 
-_OPTIONAL_SINCE_RELEASE = ("label_maturity_hours", "calibrator_promotion")
+_OPTIONAL_SINCE_RELEASE = (
+    "label_maturity_hours",
+    "calibrator_promotion",
+    "min_segment_labeled",
+)
 
 
 class RoutingConfig(BaseModel):
@@ -361,6 +377,7 @@ class RoutingRefresher:
         # With a label maturity, only decisions old enough for their slow labels to have
         # arrived are read; younger ones would contribute only their fast labels.
         until = maturity_cutoff(self._clock(), policy.label_maturity_hours)
+        gate = policy.min_segment_labeled if question.segment_by is not None else None
         report = await self._analyzer.thresholds(
             question,
             target_precision=policy.target_precision,
@@ -369,6 +386,7 @@ class RoutingRefresher:
             min_accepted=policy.min_accepted,
             holdout=0.0,
             until=until,
+            min_segment_labeled=gate,
         )
         basis = report.basis
         rule.calibrator_id = basis.calibrator.id if basis.calibrator else None
@@ -380,21 +398,37 @@ class RoutingRefresher:
             # must produce the same rule (see same_rule).
             scores += f", decisions at least {policy.label_maturity_hours:g}h old"
         notes: list[str] = []
+        evidence: dict[str, Any] = {}
+        if report.segments is not None:
+            evidence = {SEGMENTS_KEY: {n: e.as_dict() for n, e in report.segments.items()}}
+            rule.evaluation = dict(evidence)
         if rule.eligible < policy.min_labeled:
             rule.reason = (
                 f"{rule.eligible} eligible labeled decisions, fewer than min_labeled="
                 f"{policy.min_labeled}; nothing is automated yet"
             )
+            if basis.excluded_segments:
+                rule.reason += (
+                    f" ({basis.excluded_segments} more are in segments with fewer than "
+                    f"min_segment_labeled={gate}, or in none)"
+                )
             return rule
 
         selection = report.selection
         assert selection is not None  # eligible >= min_labeled >= 1
         rule.auto_threshold = selection.threshold
-        rule.evaluation = {"auto": _selection_summary(selection)}
+        rule.evaluation = {"auto": _selection_summary(selection), **evidence}
         if selection.threshold is None:
             notes.append(f"auto: none ({selection.reason})")
         else:
             notes.append(f"auto: {selection.reason}")
+            held = [
+                f"{name} ({_segment_why(e.as_dict(), policy)})"
+                for name, e in (report.segments or {}).items()
+                if e.status != "auto"
+            ]
+            if held:
+                notes.append(f"not automated: {', '.join(held)}")
 
         if policy.verify_max_error_rate is not None:
             verify = await self._analyzer.thresholds(
@@ -539,6 +573,28 @@ def drift_hold(rule: RoutingRuleRecord | None) -> dict[str, Any] | None:
     return hold if isinstance(hold, dict) else None
 
 
+SEGMENTS_KEY = "segments"
+"""Where a rule keeps its evidence per segment (in ``evaluation``), when they are gated."""
+
+
+def automated_segments(rule: RoutingRuleRecord) -> set[str] | None:
+    """The segments ``rule`` may automate, or ``None`` when it does not gate segments."""
+    evidence = (rule.evaluation or {}).get(SEGMENTS_KEY)
+    if not isinstance(evidence, dict):
+        return None
+    return {name for name, e in evidence.items() if e.get("status") == "auto"}
+
+
+def _segment_why(evidence: Mapping[str, Any] | None, policy: RoutingPolicy) -> str:
+    labeled = evidence["labeled"] if evidence else 0
+    if evidence is None or evidence["status"] == "few_labels":
+        return f"{labeled} labeled, min_segment_labeled {policy.min_segment_labeled}"
+    return (
+        f"{evidence['errors']} of {evidence['accepted']} above the threshold were wrong, over "
+        f"the {policy.max_error_rate:.1%} budget"
+    )
+
+
 def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 3] + "..."
 
@@ -636,6 +692,7 @@ class Router:
         answer: Answer,
         confidence: float,
         probabilities: Mapping[str, float] | None,
+        segment: str | None = None,
     ) -> Route:
         policy = self.config.policy_for(question.id)
         if policy is None:
@@ -654,7 +711,7 @@ class Router:
                 )
             try:
                 calibrated = state.calibrator.calibrate(
-                    confidence, probabilities, answer_key(answer)
+                    confidence, probabilities, answer_key(answer), segment
                 )
             except CalibrationError as exc:
                 return Route(
@@ -691,6 +748,18 @@ class Router:
         score = calibrated if calibrated is not None else confidence
         label = "calibrated probability" if calibrated is not None else "raw confidence"
         if rule.auto_threshold is not None and score >= rule.auto_threshold:
+            if policy.min_segment_labeled is not None and segment is not None:
+                evidence = (rule.evaluation or {}).get(SEGMENTS_KEY)
+                mine = evidence.get(segment) if isinstance(evidence, dict) else None
+                if mine is None or mine["status"] != "auto":
+                    # Also a rule selected before the question declared segments: it holds
+                    # no evidence about any of them until the next refresh.
+                    return route(
+                        "verify",
+                        f"{label} {score:.4f} clears the auto threshold "
+                        f"{rule.auto_threshold:.4f}, but segment '{segment}' is not automated "
+                        f"({_segment_why(mine, policy)})",
+                    )
             if sample_unit(decision_id) < policy.verify_sample_rate:
                 return route(
                     "verify",
@@ -752,6 +821,7 @@ class Router:
 
 __all__ = [
     "HOLD_KEY",
+    "SEGMENTS_KEY",
     "TIERS",
     "RefreshResult",
     "Route",
@@ -761,6 +831,7 @@ __all__ = [
     "RoutingPolicy",
     "RoutingRefresher",
     "Tier",
+    "automated_segments",
     "drift_hold",
     "load_routing",
     "parse_routing",

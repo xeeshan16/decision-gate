@@ -139,7 +139,12 @@ class DecisionService:
         if self._router is not None:
             with tracer.start_as_current_span("dgate.route"):
                 route = await self._router.route(
-                    question, decision_id, raw.answer, raw.confidence, raw.probabilities
+                    question,
+                    decision_id,
+                    raw.answer,
+                    raw.confidence,
+                    raw.probabilities,
+                    segment,
                 )
             record.tier = route.tier
             record.routing_reason = _clip(route.reason, MAX_REASON_LENGTH)

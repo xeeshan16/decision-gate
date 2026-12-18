@@ -1,7 +1,7 @@
 """Calibrators: maps from a backend's raw confidence to a probability that can be trusted.
 
 A calibrator is fitted on labeled decisions (raw confidence, was the answer correct) and
-then applied to new decisions. Three methods are implemented, numpy only:
+then applied to new decisions. Three pooled methods are implemented, numpy only:
 
 * **Platt scaling** fits ``p = sigmoid(a * logit(c) + b)`` by Newton's method on the
   cross-entropy, with Platt's smoothed targets so that perfectly separable data still
@@ -16,6 +16,11 @@ then applied to new decisions. Three methods are implemented, numpy only:
   answer stays the same; only its probability moves. It needs a distribution over the
   options, so it applies to predicate and choice questions only.
 
+A fourth, **segmented**, wraps a pooled calibrator for questions that declare segments
+(:class:`SegmentedCalibrator`): each segment with enough labels gets its own correction on
+top of the pooled map, shrunk towards "no correction" so that a small segment stays close
+to what the rest of the traffic says.
+
 Every calibrator reports the calibrated probability of the decided answer being correct,
 the same "top-label" quantity the metrics module measures. Parameters round-trip through
 plain JSON (``params`` / ``from_params``) so fitted calibrators can be stored and versioned.
@@ -24,6 +29,7 @@ plain JSON (``params`` / ``from_params``) so fitted calibrators can be stored an
 from __future__ import annotations
 
 import math
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, ClassVar, Literal, Protocol, get_args
@@ -32,13 +38,22 @@ import numpy as np
 import numpy.typing as npt
 
 FloatArray = npt.NDArray[np.float64]
-Method = Literal["platt", "isotonic", "temperature"]
+PooledMethod = Literal["platt", "isotonic", "temperature"]
+POOLED_METHODS: tuple[PooledMethod, ...] = get_args(PooledMethod)
+Method = Literal["platt", "isotonic", "temperature", "segmented"]
 METHODS: tuple[Method, ...] = get_args(Method)
 
 # Raw confidences are clipped to this distance from 0 and 1 before taking the logit.
 LOGIT_EPSILON = 1e-6
 # Probabilities in a distribution are clipped to this before taking the log.
 LOG_EPSILON = 1e-12
+# A segment needs this many training labels before it gets a correction of its own.
+SEGMENT_MIN_TRAIN = 30
+# Standard deviations of the Gaussian prior on a segment's correction, centred on "none"
+# (slope 1, shift 0 in log-odds). At an accuracy of 80% a label carries about 0.16 units
+# of information on the shift, so the prior on it weighs about as much as 25 labels.
+SEGMENT_SLOPE_SD = 0.25
+SEGMENT_SHIFT_SD = 0.5
 
 
 class CalibrationError(ValueError):
@@ -52,7 +67,8 @@ class CalibrationData:
     ``confidences`` and ``correct`` are always present. ``distributions`` (the predicted
     probability of every option), ``answers`` (the key of the decided answer) and
     ``truths`` (the key of the true answer) are present only when every decision has a
-    distribution, which temperature scaling requires.
+    distribution, which temperature scaling requires. ``segments`` (each decision's
+    declared segment, or ``None``) is present when the question declares segments.
     """
 
     confidences: FloatArray
@@ -60,6 +76,7 @@ class CalibrationData:
     distributions: tuple[Mapping[str, float], ...] | None = None
     answers: tuple[str, ...] | None = None
     truths: tuple[str, ...] | None = None
+    segments: tuple[str | None, ...] | None = None
 
     def __post_init__(self) -> None:
         if self.confidences.ndim != 1 or self.correct.shape != self.confidences.shape:
@@ -79,6 +96,8 @@ class CalibrationData:
             raise CalibrationError(
                 "distributions, answers and truths must all be given, one per decision"
             )
+        if self.segments is not None and len(self.segments) != len(self):
+            raise CalibrationError("segments must be given for every decision, or not at all")
 
     def __len__(self) -> int:
         return int(self.confidences.size)
@@ -107,6 +126,7 @@ class CalibrationData:
             distributions=pick(self.distributions),
             answers=pick(self.answers),
             truths=pick(self.truths),
+            segments=pick(self.segments),
         )
 
 
@@ -118,9 +138,15 @@ class Calibrator(Protocol):
         ...
 
     def calibrate(
-        self, confidence: float, probabilities: Mapping[str, float] | None, answer: str
+        self,
+        confidence: float,
+        probabilities: Mapping[str, float] | None,
+        answer: str,
+        segment: str | None = None,
     ) -> float:
-        """Calibrated probability for a single decision (``answer`` is its answer key)."""
+        """Calibrated probability for a single decision (``answer`` is its answer key).
+
+        Pooled calibrators ignore ``segment``."""
         ...
 
     def params(self) -> dict[str, Any]:
@@ -201,7 +227,11 @@ class PlattCalibrator:
         return self.transform(data.confidences)
 
     def calibrate(
-        self, confidence: float, probabilities: Mapping[str, float] | None, answer: str
+        self,
+        confidence: float,
+        probabilities: Mapping[str, float] | None,
+        answer: str,
+        segment: str | None = None,
     ) -> float:
         return float(self.transform(np.array([confidence]))[0])
 
@@ -300,7 +330,11 @@ class IsotonicCalibrator:
         return self.transform(data.confidences)
 
     def calibrate(
-        self, confidence: float, probabilities: Mapping[str, float] | None, answer: str
+        self,
+        confidence: float,
+        probabilities: Mapping[str, float] | None,
+        answer: str,
+        segment: str | None = None,
     ) -> float:
         return float(self.transform(np.array([confidence]))[0])
 
@@ -409,7 +443,11 @@ class TemperatureScaler:
         )
 
     def calibrate(
-        self, confidence: float, probabilities: Mapping[str, float] | None, answer: str
+        self,
+        confidence: float,
+        probabilities: Mapping[str, float] | None,
+        answer: str,
+        segment: str | None = None,
     ) -> float:
         if probabilities is None:
             raise CalibrationError("temperature scaling needs the decision's distribution")
@@ -426,11 +464,156 @@ class TemperatureScaler:
         return cls(temperature=float(params["temperature"]))
 
 
-AnyCalibrator = PlattCalibrator | IsotonicCalibrator | TemperatureScaler
+PooledCalibrator = PlattCalibrator | IsotonicCalibrator | TemperatureScaler
+
+
+@dataclass(frozen=True, slots=True)
+class SegmentCorrection:
+    """``p = sigmoid(slope * logit(pooled) + shift)`` for one segment's decisions."""
+
+    slope: float
+    shift: float
+    count: int
+    """Training labels it was fitted on."""
+
+
+def fit_correction(pooled: FloatArray, correct: FloatArray) -> SegmentCorrection:
+    """The posterior mode of one segment's correction, by Newton's method.
+
+    Minimises the cross-entropy of the segment's labels plus a Gaussian prior centred on
+    the identity (:data:`SEGMENT_SLOPE_SD`, :data:`SEGMENT_SHIFT_SD`). The objective is
+    strictly convex, and the prior keeps it finite even when every label is the same. With
+    no evidence the correction is the identity; with much, the prior stops mattering.
+    """
+    x = _logit(pooled)
+    design = np.column_stack([x, np.ones_like(x)])
+    identity = np.array([1.0, 0.0])
+    precision = np.array([SEGMENT_SLOPE_SD**-2, SEGMENT_SHIFT_SD**-2])
+
+    def objective(theta: FloatArray) -> float:
+        z = design @ theta
+        # log(1 + e^z) - y * z, without overflow.
+        data = float(np.sum(np.logaddexp(0.0, z) - correct * z))
+        return data + 0.5 * float(np.sum(precision * (theta - identity) ** 2))
+
+    theta = identity
+    value = objective(theta)
+    for _ in range(100):
+        p = _sigmoid(design @ theta)
+        gradient = design.T @ (p - correct) + precision * (theta - identity)
+        hessian = (design.T * (p * (1.0 - p))) @ design + np.diag(precision)
+        step = np.linalg.solve(hessian, gradient)
+        scale = 1.0
+        while scale > 1e-8 and objective(theta - scale * step) > value:
+            scale /= 2.0
+        theta = theta - scale * step
+        value = objective(theta)
+        if float(np.max(np.abs(scale * step))) < 1e-10:
+            break
+    return SegmentCorrection(float(theta[0]), float(theta[1]), int(x.size))
+
+
+@dataclass(frozen=True, slots=True)
+class SegmentedCalibrator:
+    """A pooled calibrator plus a correction for each segment that has the labels for one.
+
+    A model can be well calibrated on average and still be overconfident on one kind of
+    input and underconfident on another; a pooled calibrator then gives both the same wrong
+    probability for the same score. Fitting every segment on its own would fix that where
+    there is data and overfit where there is not, so each correction is shrunk towards the
+    pooled calibrator (see :func:`fit_correction`). Segments without a correction
+    (fewer than :data:`SEGMENT_MIN_TRAIN` training labels, never seen, or no segment at
+    all) get the pooled probability.
+
+    Only the decided answer's probability is corrected, not the distribution, so conformal
+    sets read the raw distribution, as with Platt scaling and isotonic regression. Segments
+    are mapped differently, so it can reorder decisions and, unlike Platt scaling, may not
+    reuse its training decisions for threshold selection.
+    """
+
+    pooled: PooledCalibrator
+    corrections: Mapping[str, SegmentCorrection]
+    method: ClassVar[Method] = "segmented"
+
+    @classmethod
+    def fit(
+        cls, data: CalibrationData, *, pooled: PooledCalibrator | None = None
+    ) -> SegmentedCalibrator:
+        """Fit the corrections over ``pooled`` (default: Platt scaling fitted on ``data``)."""
+        names = correctable_segments(data)
+        if not names:
+            raise CalibrationError(
+                "segmented calibration needs a question that declares segments and at least "
+                f"{SEGMENT_MIN_TRAIN} labeled training decisions in one of them"
+            )
+        base = pooled if pooled is not None else PlattCalibrator.fit(data)
+        predicted = base.predict(data)
+        assert data.segments is not None
+        of = np.array([s or "" for s in data.segments])
+        corrections = {
+            name: fit_correction(predicted[of == name], data.correct[of == name]) for name in names
+        }
+        return cls(pooled=base, corrections=corrections)
+
+    def predict(self, data: CalibrationData) -> FloatArray:
+        predicted = self.pooled.predict(data)
+        if data.segments is None:
+            return predicted
+        out = predicted.copy()
+        of = np.array([s or "" for s in data.segments])
+        for name, c in self.corrections.items():
+            mask = of == name
+            out[mask] = _sigmoid(c.slope * _logit(predicted[mask]) + c.shift)
+        return out
+
+    def calibrate(
+        self,
+        confidence: float,
+        probabilities: Mapping[str, float] | None,
+        answer: str,
+        segment: str | None = None,
+    ) -> float:
+        p = self.pooled.calibrate(confidence, probabilities, answer)
+        c = self.corrections.get(segment) if segment is not None else None
+        if c is None:
+            return p
+        return float(_sigmoid(c.slope * _logit(np.array([p])) + c.shift)[0])
+
+    def params(self) -> dict[str, Any]:
+        return {
+            "pooled": {"method": self.pooled.method, "params": self.pooled.params()},
+            "segments": {
+                name: {"slope": c.slope, "shift": c.shift, "count": c.count}
+                for name, c in self.corrections.items()
+            },
+        }
+
+    @classmethod
+    def from_params(cls, params: Mapping[str, Any]) -> SegmentedCalibrator:
+        pooled = load_calibrator(params["pooled"]["method"], params["pooled"]["params"])
+        if isinstance(pooled, SegmentedCalibrator):
+            raise CalibrationError("a segmented calibrator cannot wrap another one")
+        return cls(
+            pooled=pooled,
+            corrections={
+                str(name): SegmentCorrection(float(c["slope"]), float(c["shift"]), int(c["count"]))
+                for name, c in params["segments"].items()
+            },
+        )
+
+
+def correctable_segments(data: CalibrationData) -> list[str]:
+    """Segments with enough labels in ``data`` for a correction of their own, sorted."""
+    counts = Counter(s for s in data.segments or () if s is not None)
+    return sorted(name for name, n in counts.items() if n >= SEGMENT_MIN_TRAIN)
+
+
+AnyCalibrator = PooledCalibrator | SegmentedCalibrator
 _CLASSES: dict[str, type[AnyCalibrator]] = {
     "platt": PlattCalibrator,
     "isotonic": IsotonicCalibrator,
     "temperature": TemperatureScaler,
+    "segmented": SegmentedCalibrator,
 }
 
 
@@ -451,7 +634,7 @@ def load_calibrator(method: str, params: Mapping[str, Any]) -> AnyCalibrator:
         raise CalibrationError(f"unknown method {method!r}; choose from {list(METHODS)}") from None
     try:
         return cls.from_params(params)
-    except (KeyError, TypeError, ValueError) as exc:
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
         if isinstance(exc, CalibrationError):
             raise
         raise CalibrationError(f"invalid {method} parameters: {exc}") from exc

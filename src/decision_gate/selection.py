@@ -13,8 +13,9 @@ set as the raw scores would, and the fixed-sequence test is the same test. Confo
 sets only read the distributions, which only temperature scaling changes, and on two
 labels it changes them monotonically. In those cases the training decisions are reused
 (``DataBasis.reused_training``) instead of thrown away. Isotonic regression pools
-neighbouring scores into steps chosen from the labels, and temperature scaling over
-three or more labels can reorder decisions, so both keep the exclusion.
+neighbouring scores into steps chosen from the labels, temperature scaling over three or
+more labels can reorder decisions, and a segmented calibrator maps each segment
+differently, so all three keep the exclusion.
 
 The eligible decisions, oldest first, are then split by time: the older part selects the
 threshold (or calibrates the conformal quantile) and the newer ``holdout`` part checks
@@ -25,17 +26,19 @@ is no check.
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections import Counter
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 
 from decision_gate.backends.base import answer_key
-from decision_gate.bounds import BoundMethod
+from decision_gate.bounds import BoundMethod, upper_bound
 from decision_gate.calibrators import (
     AnyCalibrator,
+    CalibrationData,
     CalibrationError,
     PlattCalibrator,
     TemperatureScaler,
@@ -69,6 +72,67 @@ from decision_gate.thresholds import (
 
 AnyQuestion = PredicateQuestion | ChoiceQuestion | ScoreQuestion
 DEFAULT_SELECTION_HOLDOUT = 0.3
+NO_SEGMENT = "_none"
+"""Key for decisions stored without a segment (made before the question declared any)."""
+
+SegmentStatus = Literal["auto", "few_labels", "over_budget"]
+
+
+@dataclass(frozen=True, slots=True)
+class SegmentEvidence:
+    """What the labeled decisions say about automating one segment.
+
+    ``accepted`` and ``errors`` count its decisions at or above the selected threshold.
+    """
+
+    labeled: int
+    accepted: int
+    errors: int
+    status: SegmentStatus
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "labeled": self.labeled,
+            "accepted": self.accepted,
+            "errors": self.errors,
+            "status": self.status,
+        }
+
+
+def segment_evidence(
+    segments: Sequence[str | None],
+    correct: np.ndarray,
+    accepted: np.ndarray,
+    *,
+    min_labeled: int,
+    target_precision: float,
+    confidence: float,
+    bound: BoundMethod,
+) -> dict[str, SegmentEvidence]:
+    """Per segment: may it be automated with the threshold that ``accepted`` came from?
+
+    * ``few_labels``: fewer than ``min_labeled`` labeled decisions. Decisions without a
+      segment are always here: nobody knows which kind of input they were.
+    * ``over_budget``: enough labels, and at ``confidence`` the segment's accepted
+      decisions are wrong more often than the budget allows. The threshold meets the
+      budget over all segments together, which can hide one that does not.
+    * ``auto``: neither. This is the absence of evidence against the segment, not a
+      guarantee for it.
+    """
+    of = np.array([s if s is not None else NO_SEGMENT for s in segments])
+    out: dict[str, SegmentEvidence] = {}
+    for name in sorted(set(of.tolist())):
+        mine = of == name
+        labeled = int(mine.sum())
+        above = int((mine & accepted).sum())
+        right = int(correct[mine & accepted].sum())
+        status: SegmentStatus = "auto"
+        if name == NO_SEGMENT or labeled < min_labeled:
+            status = "few_labels"
+        elif above and upper_bound(right, above, confidence, bound) < target_precision:
+            status = "over_budget"
+        out[name] = SegmentEvidence(labeled, above, above - right, status)
+    return out
 
 
 class SelectionError(ValueError):
@@ -90,6 +154,8 @@ class DataBasis:
     calibrator: CalibratorRecord | None
     reused_training: int = 0
     """Calibrator training decisions kept because the calibrator preserves their order."""
+    excluded_segments: int = 0
+    """Eligible decisions left out because their segment is not automated."""
 
     @property
     def question_key(self) -> str:
@@ -109,6 +175,8 @@ class ThresholdReport:
     """``None`` when there were no decisions to select on."""
     check: ThresholdCheck | None
     """The selected threshold on the held-out decisions, when both exist."""
+    segments: dict[str, SegmentEvidence] | None = None
+    """Evidence per segment, when ``min_segment_labeled`` was given."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,8 +201,8 @@ def calibrated_distributions(
 ) -> list[dict[str, float]]:
     """Each row's distribution, temperature-scaled when the calibrator rescales them.
 
-    Platt and isotonic calibrators only recalibrate the decided answer's probability, not
-    the distribution, so the raw distribution is used with them.
+    The other calibrators only recalibrate the decided answer's probability, not the
+    distribution, so the raw distribution is used with them.
     """
     result: list[dict[str, float]] = []
     for row in rows:
@@ -162,7 +230,7 @@ def reuses_training_data(
     if isinstance(calibrator, TemperatureScaler):
         return two_labels
     if purpose == "conformal":
-        return True  # Platt and isotonic leave the distributions untouched.
+        return True  # The other calibrators leave the distributions untouched.
     if isinstance(calibrator, PlattCalibrator):
         return calibrator.a > 0.0
     return False
@@ -220,8 +288,20 @@ class GateAnalyzer:
         since: datetime | None = None,
         until: datetime | None = None,
         use_calibrator: bool = True,
+        min_segment_labeled: int | None = None,
+        only_segments: Collection[str] | None = None,
     ) -> ThresholdReport:
-        """Select the automation threshold for one question version."""
+        """Select the automation threshold for one question version.
+
+        With ``min_segment_labeled``, segments with fewer eligible labeled decisions are
+        left out before anything is selected, so the test runs on the kind of traffic the
+        threshold will be applied to, and the report says which segments the labels allow
+        automating (see :func:`segment_evidence`). ``only_segments`` leaves out every
+        other segment instead: the drift monitor re-selects for the segments a rule
+        already automates.
+        """
+        if min_segment_labeled is not None and holdout:
+            raise SelectionError("segment evidence needs every label: use holdout=0")
         rows, excluded, reused, record, calibrator = await self._rows(
             question,
             since=since,
@@ -229,29 +309,38 @@ class GateAnalyzer:
             use_calibrator=use_calibrator,
             purpose="thresholds",
         )
+        every_row = rows
+        if min_segment_labeled is not None:
+            counts = Counter(r.segment for r in rows if r.segment is not None)
+            only_segments = [s for s, n in counts.items() if n >= min_segment_labeled]
+        if only_segments is not None:
+            rows = [r for r in rows if r.segment in only_segments]
+        left_out = len(every_row) - len(rows)
         n_select = split_point(len(rows), holdout)
         basis = DataBasis(
             question_id=question.id,
             question_version=question.version,
-            labeled=len(rows) + excluded,
+            labeled=len(every_row) + excluded,
             excluded_training=excluded,
             selection_count=n_select,
             holdout_count=len(rows) - n_select,
             calibrator=record,
             reused_training=reused,
+            excluded_segments=left_out,
         )
         if n_select == 0:
-            return ThresholdReport(basis=basis, selection=None, check=None)
+            return ThresholdReport(
+                basis=basis,
+                selection=None,
+                check=None,
+                segments=None
+                if min_segment_labeled is None
+                else self._evidence(
+                    every_row, None, None, min_segment_labeled, target_precision, confidence, bound
+                ),
+            )
         data = calibration_data(rows)
-        if calibrator is None:
-            scores = data.confidences
-        else:
-            try:
-                scores = calibrator.predict(data)
-            except CalibrationError as exc:
-                raise SelectionError(
-                    f"the active calibrator cannot score these decisions: {exc}"
-                ) from exc
+        scores = self._scores(data, calibrator)
         try:
             selection = select_threshold(
                 scores[:n_select],
@@ -266,7 +355,57 @@ class GateAnalyzer:
         check = None
         if selection.threshold is not None and n_select < len(rows):
             check = apply_threshold(selection.threshold, scores[n_select:], data.correct[n_select:])
-        return ThresholdReport(basis=basis, selection=selection, check=check)
+        segments = None
+        if min_segment_labeled is not None:
+            segments = self._evidence(
+                every_row,
+                calibrator,
+                selection.threshold,
+                min_segment_labeled,
+                target_precision,
+                confidence,
+                bound,
+            )
+        return ThresholdReport(basis=basis, selection=selection, check=check, segments=segments)
+
+    @staticmethod
+    def _scores(data: CalibrationData, calibrator: AnyCalibrator | None) -> np.ndarray:
+        if calibrator is None:
+            return data.confidences
+        try:
+            return calibrator.predict(data)
+        except CalibrationError as exc:
+            raise SelectionError(
+                f"the active calibrator cannot score these decisions: {exc}"
+            ) from exc
+
+    @classmethod
+    def _evidence(
+        cls,
+        rows: Sequence[LabeledRow],
+        calibrator: AnyCalibrator | None,
+        threshold: float | None,
+        min_labeled: int,
+        target_precision: float,
+        confidence: float,
+        bound: BoundMethod,
+    ) -> dict[str, SegmentEvidence]:
+        """Evidence over every eligible row, the left-out segments included."""
+        if not rows:
+            return {}
+        data = calibration_data(rows)
+        accepted = np.zeros(len(rows), dtype=bool)
+        if threshold is not None:
+            accepted = cls._scores(data, calibrator) >= threshold
+        return segment_evidence(
+            [r.segment for r in rows],
+            data.correct,
+            accepted,
+            min_labeled=min_labeled,
+            target_precision=target_precision,
+            confidence=confidence,
+            bound=bound,
+        )
 
     async def conformal(
         self,
@@ -344,12 +483,15 @@ class GateAnalyzer:
 
 __all__ = [
     "DEFAULT_SELECTION_HOLDOUT",
+    "NO_SEGMENT",
     "ConformalReport",
     "DataBasis",
     "GateAnalyzer",
+    "SegmentEvidence",
     "SelectionError",
     "ThresholdReport",
     "calibrated_distributions",
     "reuses_training_data",
+    "segment_evidence",
     "split_point",
 ]

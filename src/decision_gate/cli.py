@@ -1592,6 +1592,8 @@ def _policy_line(policy: Any) -> str:
         line += f", decisions at least {policy.label_maturity_hours:g}h old"
     if policy.calibrator_promotion == "routing":
         line += ", calibrators promoted on the routing tail"
+    if policy.min_segment_labeled is not None:
+        line += f", min {policy.min_segment_labeled} labeled per declared segment"
     return line
 
 

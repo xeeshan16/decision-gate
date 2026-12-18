@@ -71,7 +71,13 @@ from decision_gate.metrics import ece_interval, expected_calibration_error
 from decision_gate.questions import ScoreQuestion
 from decision_gate.refit import calibration_data
 from decision_gate.reviews import Clock, as_utc, utc_now
-from decision_gate.routing import HOLD_KEY, RoutingConfig, RoutingPolicy, drift_hold
+from decision_gate.routing import (
+    HOLD_KEY,
+    RoutingConfig,
+    RoutingPolicy,
+    automated_segments,
+    drift_hold,
+)
 from decision_gate.selection import AnyQuestion, GateAnalyzer, SelectionError
 
 EVENT_DETECTED = "drift.detected"
@@ -157,12 +163,21 @@ class DriftMonitor:
         )
 
         record = await self._calibrators.active(question.id, question.version)
-        scores = self._scores(cur_rows, record, policy)
         rule_current = (
             rule is not None
             and rule.policy_fingerprint == policy.fingerprint()
             and rule.calibrator_id == (record.id if record else None)
         )
+        only = automated_segments(rule) if rule is not None and rule_current else None
+        if only is not None:
+            # A segment the rule does not automate goes to people whatever it scores, so
+            # all of it is labeled, while the auto tier is only sampled. Mixing the two
+            # would make a change in who gets labeled look like drift, and its errors say
+            # nothing about the auto tier. Every signal that reads labels therefore looks
+            # at the automated segments; the score PSI still covers all traffic.
+            ref_rows = [r for r in ref_rows if r.segment in only]
+            cur_rows = [r for r in cur_rows if r.segment in only]
+        scores = self._scores(cur_rows, record, policy)
         signals = [
             score_psi_signal(ref_scores, cur_scores, drift),
             label_psi_signal(question, ref_rows, cur_rows, drift),
@@ -191,6 +206,7 @@ class DriftMonitor:
                 "scores": scores.source,
                 "rule_id": str(rule.id) if rule else None,
                 "rule_current": rule_current,
+                **({"segments": sorted(only)} if only is not None else {}),
             },
             action="none",
             action_reason="no drift" if status != "drift" else "",
@@ -268,7 +284,7 @@ class DriftMonitor:
             return None
 
         old = current.auto_threshold
-        threshold, why = await self._window_threshold(question, policy, check)
+        threshold, why = await self._window_threshold(question, policy, check, current)
         if threshold is not None and threshold <= old:
             check.action = "not_tightened"
             check.action_reason = (
@@ -306,7 +322,7 @@ class DriftMonitor:
         Until the window supports a threshold the tier stays held, and each check tries
         again.
         """
-        threshold, why = await self._window_threshold(question, policy, check)
+        threshold, why = await self._window_threshold(question, policy, check, current)
         if threshold is None:
             check.action = "already_tightened"
             check.action_reason = (
@@ -364,9 +380,14 @@ class DriftMonitor:
         return rule
 
     async def _window_threshold(
-        self, question: AnyQuestion, policy: RoutingPolicy, check: DriftCheckRecord
+        self,
+        question: AnyQuestion,
+        policy: RoutingPolicy,
+        check: DriftCheckRecord,
+        current: RoutingRuleRecord,
     ) -> tuple[float | None, str]:
-        """Select the auto threshold on the current window's labels only."""
+        """Select the auto threshold on the current window's labels only, in the segments
+        ``current`` automates (the replacement rule keeps its evidence per segment)."""
         try:
             report = await self._analyzer.thresholds(
                 question,
@@ -377,6 +398,7 @@ class DriftMonitor:
                 holdout=0.0,
                 since=as_utc(check.window_start),
                 until=as_utc(check.window_end),
+                only_segments=automated_segments(current),
             )
         except SelectionError as exc:
             return None, f"no threshold can be selected on the window: {exc}"

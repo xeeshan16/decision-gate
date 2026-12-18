@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from decision_gate.calibrators import (
-    METHODS,
+    POOLED_METHODS,
     CalibrationData,
     CalibrationError,
     IsotonicCalibrator,
@@ -292,7 +292,7 @@ class TestTemperature:
 
 
 class TestRegistryHelpers:
-    @pytest.mark.parametrize("method", METHODS)
+    @pytest.mark.parametrize("method", POOLED_METHODS)
     def test_params_round_trip(self, method: str) -> None:
         rng = np.random.default_rng(0)
         distributions = [
