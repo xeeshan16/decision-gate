@@ -381,7 +381,7 @@ DGATE_TEST_DATABASE_URL=postgresql+asyncpg://dgate:dgate@localhost:5432/dgate_te
 CI runs on every push:
 
 - **check** (Python 3.12 and 3.13, PostgreSQL 17 service): ruff, mypy (strict), the test
-  suite on SQLite and PostgreSQL with a 95% coverage floor, `uv build`,
+  suite on SQLite and PostgreSQL with a 95% coverage floor (measured on 3.13), `uv build`,
   CLI smoke tests, a short simulation against PostgreSQL, one with segments that checks
   nothing unlabeled is automated, and an API smoke test covering idempotent replay,
   outcomes over HTTP and JSON Lines, calibration metrics, refit, threshold selection,

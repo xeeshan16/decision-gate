@@ -17,7 +17,7 @@ jobs:
   check:
     name: check (Python ${{ matrix.python }})
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -60,7 +60,11 @@ jobs:
         run: uv run mypy
 
       - name: Test
-        run: uv run pytest --cov --cov-report=term --cov-fail-under=95
+        # Every test runs on both versions. Coverage doubles the run time and would say
+        # the same twice, so only one of them measures it and enforces the floor.
+        run: >-
+          uv run pytest
+          ${{ matrix.python == '3.13' && '--cov --cov-report=term --cov-fail-under=95' || '' }}
 
       - name: Build
         run: uv build
