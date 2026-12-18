@@ -53,6 +53,20 @@ guarantee that holds with 95% confidence. When drift is detected, the monitor su
 raises the auto threshold, and nothing more is automated until the evidence supports it.
 [docs/STATISTICS.md](docs/STATISTICS.md) explains each guarantee and where it stops.
 
+A budget met on average can still hide a bad corner: in that run the refund auto tier is
+within its 10% budget, but of the labeled digital items in it 25 of 140 were wrong (18%).
+Declaring the refund category as a [segment](docs/GUIDE.md#segments) holds such a corner
+back, along with product lines nobody has labeled yet. Totals over seeds 7, 1, 2 and 3 of
+the same simulation ([seed-7 report](docs/reports/simulation-segments-seed-7.md)):
+
+| `refund.eligible` (budget 10%) | Steady: automated | Steady: true auto error | Drift: automated | Drift: true auto error |
+| --- | ---: | ---: | ---: | ---: |
+| no segments | 94.8% | 4.9% (524/10,621) | 47.0% | 9.4% (495/5,261) |
+| `--segments` | 85.2% | 3.7% (355/9,544) | 43.3% | 3.6% (176/4,849) |
+
+The price is the ten points of steady coverage that were digital items. `ticket.queue`
+declares its channel, which says nothing about difficulty, and its results do not change.
+
 | `ticket.queue` reliability, steady | `ticket.queue` reliability, drift |
 | --- | --- |
 | ![ticket.queue, steady phase](docs/reports/diagrams/ticket.queue-steady.svg) | ![ticket.queue, drift phase](docs/reports/diagrams/ticket.queue-drift.svg) |
@@ -159,6 +173,9 @@ traffic in **shadow mode** and be compared with the primary on the same labeled 
   versioned registry, held-out promotion and rollback. Promotion can also replay the
   routing policy on held-out labels and keep the calibrator whose auto tier automates
   more within the error budget.
+- Declared input segments (a customer tier, a ticket source): calibration metrics per
+  segment, per-segment corrections shrunk towards the pooled calibrator and used only when
+  they clearly help, and an opt-in gate that automates a segment only on its own evidence.
 - Threshold selection with precision guarantees, and split-conformal answer sets (LAC,
   APS) for the people who handle the rest.
 - Routing tiers from a per-question policy, stored as audited rules.
@@ -265,7 +282,7 @@ $ curl -s -X POST localhost:8080/v1/decide -H 'content-type: application/json' \
 {"id":"f13ef5f8-2004-4ff0-ba82-1f3757226c5c","question":"refund.eligible","question_version":1,
  "answer":true,"confidence":0.7618304815842805,"calibrated_confidence":null,
  "tier":"human","reason":"refund.eligible@v1 is not calibrated yet","answer_set":null,
- "routing_rule_id":null,"probabilities":{"true":0.7618304815842805,"false":0.23816951841571954},
+ "routing_rule_id":null,"segment":null,"probabilities":{"true":0.7618304815842805,"false":0.23816951841571954},
  "backend":"fake","model_version":"fake-1","latency_ms":0.27013499999384294,
  "idempotency_key":"order-1042","created_at":"2026-11-11T09:58:38.078616Z","outcome":null}
 ```
@@ -326,7 +343,7 @@ src/decision_gate/
   service.py            decide: backend call, validation, routing, storage
   backends/             fake, HTTP decision API, OpenAI-compatible LLM
   calibration.py        metrics (ECE, MCE, Brier, log loss, reliability bins)
-  calibrators.py        Platt, isotonic, temperature (numpy only)
+  calibrators.py        Platt, isotonic, temperature, per-segment corrections (numpy only)
   refit.py              calibrator registry and held-out promotion
   bounds.py, thresholds.py, selection.py   precision bounds and threshold selection
   conformal.py          split-conformal answer sets
@@ -364,8 +381,9 @@ DGATE_TEST_DATABASE_URL=postgresql+asyncpg://dgate:dgate@localhost:5432/dgate_te
 CI runs on every push:
 
 - **check** (Python 3.12 and 3.13, PostgreSQL 17 service): ruff, mypy (strict), the test
-  suite on SQLite and PostgreSQL with a 95% coverage floor, `uv build`, CLI smoke tests, a
-  short simulation against PostgreSQL, and an API smoke test covering idempotent replay,
+  suite on SQLite and PostgreSQL with a 95% coverage floor, `uv build`,
+  CLI smoke tests, a short simulation against PostgreSQL, one with segments that checks
+  nothing unlabeled is automated, and an API smoke test covering idempotent replay,
   outcomes over HTTP and JSON Lines, calibration metrics, refit, threshold selection,
   conformal fits, routing, the review queue, drift checks and `/metrics`.
 - **stack**: validates the Compose file with every profile, builds the image, starts the
@@ -383,9 +401,8 @@ CI runs on every push:
 - **A reviewer UI.** The queue has a complete API (claim, release, resolve, stats) but no
   front end; a small page per question with the answer set highlighted would make it
   usable by a support team.
-- **Per-segment calibration.** The simulator shows the main failure mode: a calibrator fitted
-  on one mix of easy and hard items is wrong for another. Calibrating per declared segment
-  (customer tier, ticket source) would narrow that gap.
+- **Segments in shadow comparisons.** Shadow mode and routing-tail promotion still compare
+  auto tiers over all traffic, not segment by segment.
 
 ## License
 

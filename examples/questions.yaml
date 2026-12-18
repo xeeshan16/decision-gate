@@ -12,6 +12,9 @@ questions:
     kind: choice
     prompt: Which support queue should handle this ticket?
     options: [billing, technical, account, shipping, other]
+    # segment_by:              # split the traffic by a field of the input: calibration per
+    #   field: customer.tier   # segment, and a gate with min_segment_labeled (routing.yaml)
+    #   values: [free, pro, enterprise]   # any other value is the segment "_other"
     description: Synthetic ticket-triage question used by the demo.
 
   - id: ticket.handling_minutes

@@ -16,6 +16,8 @@ defaults:
   #                           # labels differ from early ones (`dgate outcomes delay`)
   # calibrator_promotion: routing  # refits also compare the auto tiers this policy would
   #                                # give; a clear difference overrules log loss
+  # min_segment_labeled: 50  # for questions with segment_by: automate a segment only with
+  #                          # this many labels of its own and no evidence it is over budget
 
 # No `default:` policy, so questions not listed below always go to a human.
 

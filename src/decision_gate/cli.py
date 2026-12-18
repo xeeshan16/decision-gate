@@ -2464,6 +2464,14 @@ def simulate_run(
     ] = 7,
     min_improvement: MinImprovementOption = 0.0,
     improvement_confidence: ImprovementConfidenceOption = 0.0,
+    segments: Annotated[
+        bool,
+        typer.Option(
+            "--segments",
+            help="Declare input segments (refund category, ticket channel), and gate them "
+            "with min_segment_labeled 50 unless --routing is given.",
+        ),
+    ] = False,
     routing: Annotated[
         Path | None,
         typer.Option("--routing", "-r", help="Routing policies. Default: built-in examples."),
@@ -2511,6 +2519,7 @@ def simulate_run(
             outcome_rate=outcome_rate,
             outcome_delay_days=outcome_delay_days,
             refit_every_days=refit_every,
+            segments=segments,
             **_improvement_options(min_improvement, improvement_confidence),
         )
         from decision_gate.simulator.datasets import make_dataset

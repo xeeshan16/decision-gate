@@ -17,8 +17,8 @@ The HTTP endpoints, every configuration variable and the question catalog format
 | `POST /v1/outcomes/batch` | Up to 1,000 outcomes with a per-item status |
 | `GET /v1/outcomes/stats` | Per question version: decisions, labeled, label rate, raw accuracy, mean raw confidence and the gap (`?question=` filters) |
 | `GET /v1/outcomes/delay` | Label delay for one question version (`?question=`, `?version=`): label and error rate by decision age, delay quantiles overall and per source, a suggested `label_maturity_hours`, and a Cochran-Mantel-Haenszel test of late against early labels within confidence strata (`?lookback_days=`, `?settle_hours=`, `?bucket_hours=`, `?coverage=`, `?split_hours=`, `?strata=`, `?alpha=`). `404` unknown question, `422` invalid options |
-| `GET /v1/calibration/metrics` | ECE, MCE, Brier, log loss, multi-class scores and reliability bins per question version, optionally per backend and model version |
-| `POST /v1/calibrators/refit` | Fit calibrators on labeled decisions and activate the best if it wins on held-out data. Outcome `unchanged` (nothing stored) when the newest fit already used the same labels and options against the calibrator active now; `"force": true` refits anyway. `"label_maturity_hours"` reads only decisions at least that old. `"promote_on": "routing"` also replays the question's routing policy on the held-out decisions and lets a clear difference between the two auto tiers promote or reject the fit (`evaluation.routing_tail`); `422` when the question has no policy. `404` unknown question, `422` invalid options (e.g. `temperature` on a score question) |
+| `GET /v1/calibration/metrics` | ECE, MCE, Brier, log loss, multi-class scores and reliability bins per question version, optionally split by `?group_by=backend`, `model_version` and/or `segment` |
+| `POST /v1/calibrators/refit` | Fit calibrators on labeled decisions and activate the best if it wins on held-out data. Outcome `unchanged` (nothing stored) when the newest fit already used the same labels and options against the calibrator active now; `"force": true` refits anyway. `"label_maturity_hours"` reads only decisions at least that old. `"promote_on": "routing"` also replays the question's routing policy on the held-out decisions and lets a clear difference between the two auto tiers promote or reject the fit (`evaluation.routing_tail`); `422` when the question has no policy. `404` unknown question, `422` invalid options (e.g. `temperature` on a score question, or `segmented` on a question without segments) |
 | `GET /v1/calibrators`, `GET /v1/calibrators/{id}` | The calibrator registry (`?question=`, `?version=`, `?status=` filter) with parameters and held-out evaluation |
 | `POST /v1/calibrators/{id}/activate` | Make a stored calibrator active (roll back); the current one is retired |
 | `POST /v1/thresholds/select` | The lowest automation threshold whose precision meets the target with confidence, the candidate curve and a held-out check. `404` unknown question, `422` invalid options or a calibrator that cannot score the data |
@@ -97,6 +97,9 @@ questions:
     kind: choice
     prompt: Which support queue should handle this ticket?
     options: [billing, technical, account, shipping, other]
+    segment_by:           # optional: split the traffic into segments
+      field: customer.tier  # a key of the input, or a dotted path
+      values: [free, pro, enterprise]  # anything else is the segment "_other"
   - id: ticket.handling_minutes
     kind: score
     prompt: Estimate how many minutes an agent will need.
@@ -104,6 +107,11 @@ questions:
     max_value: 240
     tolerance: 15         # within 15 minutes counts as correct
 ```
+
+`segment_by` is not sent to the backend, and adding it does not need a version bump. Values
+are matched as text (`true`, `false` and integers included), must not start with `_`, and
+at most 64 are allowed. Bump the version when you change `field`, or the meaning of a value:
+stored decisions keep the segment they were given. See [segments](GUIDE.md#segments).
 
 ## Worker metrics
 

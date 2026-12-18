@@ -1227,3 +1227,65 @@ clean.
 
 **Next:** the remaining "What I'd do next" items are a reviewer UI and per-segment
 calibration.
+
+## Maintenance (2026-12-18): per-segment calibration and a segment gate
+
+The "per-segment calibration" item from "What I'd do next". One calibrator and one
+threshold per question meet the error budget over all traffic together, which can hide a
+kind of input the model is much worse at, and says nothing about a kind it was never
+checked on.
+
+**What changed**
+
+- **Declared segments.** `segment_by: {field, values}` on a question. The list is closed
+  (anything else is `_other`), so free-form input cannot create segments. Every decision
+  stores its segment (migration 0008, a nullable column) because the input itself may not
+  be stored. `dgate segments backfill` fills in earlier decisions from stored inputs, in
+  batches, without changing recorded ones. Calibration metrics split by segment.
+- **`segmented` calibrator.** The best pooled calibrator plus a slope and shift in log-odds
+  per segment with at least 30 training labels, fitted with a Gaussian prior centred on "no
+  correction". It is one more method in the registry, so activation, rollback, rules and
+  drift checks work on it unchanged. It can reorder decisions, so its training decisions
+  are never reused for thresholds.
+- **The gate**, `min_segment_labeled` on a routing policy (opt-in, left out of the stored
+  policy and fingerprint while unset). Segments with too few eligible labels are left out of
+  threshold selection; those, and segments whose decisions above the threshold are clearly
+  over the budget, go to `verify` with the reason. The evidence is in the rule
+  (`evaluation.segments`). A rule with no such evidence automates no declared segment.
+- **Simulator.** `dgate simulate run --segments` declares the refund category (informative)
+  and the ticket channel (not), and reports the true error per segment. Without the flag the
+  committed seed-7 report regenerates byte for byte.
+
+**What the simulator said, and the two design changes it forced**
+
+- The first version took `segmented` whenever its held-out log loss was lower. On the ticket
+  channel, which says nothing about correctness, that happened on 25-32% of 60 simulated
+  datasets. It now needs a clear paired gain (95%): 0-5% there, and still 97% on refunds
+  once the mix has drifted.
+- The first gated seed-7 run suspended the refund auto tier on day 29, with no drift. The
+  held-back digital items were all labeled while the auto tier was only sampled, so the
+  labeled outcome mix moved although the traffic had not. Drift signals that read labels now
+  look only at the segments the rule automates. No false alarms on seeds 7, 1, 2 and 3.
+- With both, over those four seeds: true auto error on `refund.eligible` 4.9% to 3.7% steady
+  and 9.4% to 3.6% under drift, for 94.8% to 85.2% and 47.0% to 43.3% coverage.
+  `ticket.queue` is identical to the runs without segments.
+
+**Checks:** `tests/test_segments.py` on SQLite and PostgreSQL 16: segment lookup and
+validation; corrections recovering a known map, sitting at the minimum of the penalised
+loss, shrinking with few labels and staying finite on one-sided ones; JSON round trips over
+each pooled method; a labels digest pinned from before the change; storage, backfill and
+reports; refits that take and refuse the corrections; the gate's statuses, reasons and
+fail-closed cases; drift with and without the gate; a simulated run in which nothing
+undeclared is automated. CI runs a gated simulation and checks the same.
+
+**Known limits**
+
+- `auto` for a segment is the absence of evidence against it, not a guarantee.
+- A new segment reaches the calibrator's training split only once it is older than the
+  newest 30% of labels; until then it gets the pooled probability and relies on the gate.
+- A large bad segment still counts in threshold selection, so without a calibrator that
+  separates it, it can raise the threshold for everyone.
+- Shadow comparisons and routing-tail promotion compare over all traffic.
+
+**Next:** the remaining "What I'd do next" items are a reviewer UI and segments in shadow
+comparisons.

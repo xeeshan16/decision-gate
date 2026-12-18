@@ -105,8 +105,16 @@ DEFAULT_ROUTING: dict[str, Any] = {
 }
 
 
-def default_routing() -> RoutingConfig:
-    return parse_routing(DEFAULT_ROUTING, source="<simulator defaults>")
+# Added to the default policies when the simulated questions declare segments.
+DEFAULT_MIN_SEGMENT_LABELED = 50
+
+
+def default_routing(*, segments: bool = False) -> RoutingConfig:
+    raw = DEFAULT_ROUTING
+    if segments:
+        gate = {"min_segment_labeled": DEFAULT_MIN_SEGMENT_LABELED}
+        raw = {**raw, "defaults": {**raw["defaults"], **gate}}
+    return parse_routing(raw, source="<simulator defaults>")
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,6 +133,8 @@ class SimulationConfig:
     # Passed to every refit: the margin and paired test a new calibrator must clear.
     min_improvement: float = DEFAULT_MIN_IMPROVEMENT
     improvement_confidence: float | None = DEFAULT_IMPROVEMENT_CONFIDENCE
+    segments: bool = False
+    """Declare an input segment on each question (see :mod:`.datasets`)."""
     start: datetime = DEFAULT_START
 
     def __post_init__(self) -> None:
@@ -198,6 +208,8 @@ class DecisionTrace:
     calibrated: float | None
     correct: bool
     labeled_by: str | None
+    declared: str | None = None
+    """The declared segment, which the gate sees (``segment`` is hidden from it)."""
 
 
 @dataclass(slots=True)
@@ -255,8 +267,10 @@ class Simulation:
         progress: Callable[[int, int], None] | None = None,
     ) -> None:
         self.config = config
-        self.routing = routing or default_routing()
-        self.datasets: list[Dataset] = [make_dataset(name) for name in config.datasets]
+        self.routing = routing or default_routing(segments=config.segments)
+        self.datasets: list[Dataset] = [
+            make_dataset(name, declare_segments=config.segments) for name in config.datasets
+        ]
         self.catalog = QuestionCatalog(questions=tuple(d.question for d in self.datasets))
         self._database_url = database_url
         self._profiles = profiles or default_profiles(config.overconfidence)
@@ -451,6 +465,7 @@ class Simulation:
             calibrated=record.calibrated_confidence,
             correct=correct,
             labeled_by=labeled_by,
+            declared=record.segment,
         )
 
     async def _maintain(

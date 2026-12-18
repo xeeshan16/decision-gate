@@ -16,7 +16,8 @@ Contents: [the core quantity](#1-the-core-quantity) ·
 [shadow comparisons](#7-comparing-two-models) ·
 [what the simulator shows](#8-what-the-simulator-shows) ·
 [label delay](#9-label-delay) ·
-[limits](#10-what-is-not-guaranteed)
+[segments](#10-segments) ·
+[limits](#11-what-is-not-guaranteed)
 
 ## 1. The core quantity
 
@@ -372,7 +373,60 @@ against 100/1888 = 5.3%, 4.3%-6.4%). That is one seed with overlapping intervals
 simulator's delay is not informative, so the run shows the cost (fewer, older labels) and
 that nothing breaks, not a benefit. The maturity is for pipelines where the test fires.
 
-## 10. What is not guaranteed
+## 10. Segments
+
+A question can declare a field of its input that splits its traffic into segments (see the
+[guide](GUIDE.md#segments)).
+
+**The corrections.** With `q` the pooled calibrated probability, segment `s` gets
+`sigmoid(a_s * logit(q) + b_s)`. `a_s` and `b_s` maximise the likelihood of the segment's
+training labels times a Gaussian prior centred on "no correction": `a_s ~ N(1, 0.25^2)`,
+`b_s ~ N(0, 0.5^2)`. At 80% accuracy one label carries 0.8 * 0.2 = 0.16 units of Fisher
+information on the shift and the prior carries `1 / 0.5^2 = 4`, so the prior on the shift
+weighs about as much as 25 labels. The prior is a fixed choice, not one estimated from the
+data.
+
+**When they are used.** Splitting traffic always fits the training data better, so `auto`
+asks for a clear held-out gain over the pooled calibrator: a one-sided 95% lower bound on
+the paired log-loss difference above zero. Simply taking the lower held-out log loss is not
+enough. On 60 simulated datasets per row (70% training, 30% held out):
+
+| Segment | Labels | Mean gain (nats) | Lower log loss | Clear at 95% |
+| --- | ---: | ---: | ---: | ---: |
+| refund category | 1,400 | -0.0012 | 35% | 2% |
+| refund category | 4,200 | +0.0007 | 65% | 12% |
+| refund category, second half drifted | 5,600 | +0.0189 | 100% | 97% |
+| ticket channel (uninformative) | 1,400 | -0.0018 | 25% | 0% |
+| ticket channel (uninformative) | 4,200 | -0.0005 | 32% | 5% |
+
+The test is conservative when segments differ a little, and decisive when the mix has moved,
+which is when a pooled calibrator is most wrong. A segmented calibrator can reorder
+decisions, so its training decisions are never reused for threshold selection.
+
+**The gate** (`min_segment_labeled`). Segments with too few eligible labels are removed
+*before* selection. That depends on how many labels there are, not on what they say, so the
+fixed-sequence test keeps its guarantee for the traffic that remains. A segment is then also
+held back if the one-sided bound puts its precision above the threshold below the target.
+This step looks at outcomes, but when the segment really is over budget, removing it can
+only lower the error rate of the rest: if the whole is within the budget and one part is
+above it, the remainder is below it. With probability up to one minus the confidence, a
+segment exactly at the budget is held back by chance, which costs reviews, and can leave the
+remainder slightly worse than the whole.
+
+**What it does not give you.** `auto` for a segment means "enough labels and no evidence
+against it". A segment with 50 labels and a true error rate of 15% against a 10% budget will
+often pass. Budgets per segment need the segment to be its own question.
+
+**In the simulator** (`--segments`, totals over seeds 7, 1, 2 and 3), the true auto error on
+`refund.eligible` fell from 4.9% to 3.7% in the steady phase and from 9.4% to 3.6% under
+drift. Coverage fell from 94.8% to 85.2% and from 47.0% to 43.3%. Most of the drift effect is
+the marketplace line, which nobody declared: all 2,780 of its decisions went to people. The
+simulator's category is a good segment by construction. On `ticket.queue` the declared
+channel says nothing about difficulty; its corrections were never activated, no channel was held
+back, and the results are the same as without segments, including a 9.2% true error under
+drift that segments on the wrong field do nothing about.
+
+## 11. What is not guaranteed
 
 - **Non-i.i.d. labels.** If outcomes arrive only for some kinds of decisions (for example,
   only disputed refunds get a label), every estimate above is biased toward that subset.
@@ -382,8 +436,8 @@ that nothing breaks, not a benefit. The maturity is for pipelines where the test
 - **Wrong labels.** Reviewer mistakes are counted as truth. The simulator's
   `--reviewer-accuracy` shows the effect; decision-gate does not model label noise.
 - **Per-decision coverage.** Conformal sets and thresholds are guarantees on average over
-  decisions, not for any single one, and not per segment unless a segment is its own
-  question.
+  decisions, not for any single one, and not per segment (section 10) unless a segment is
+  its own question.
 - **Sudden drift.** Detection needs a window of new traffic and labels; decisions made
   between the change and its detection are covered only by the old guarantee.
 - **Repeated selection.** Each refresh is a new test on overlapping data. The per-refresh

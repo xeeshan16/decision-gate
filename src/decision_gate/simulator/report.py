@@ -81,6 +81,23 @@ def summarize(traces: Sequence[DecisionTrace]) -> dict[str, Any]:
     }
 
 
+def summarize_declared(traces: Sequence[DecisionTrace]) -> dict[str, Any]:
+    """Traffic share, auto share and true auto error per declared segment."""
+    groups: dict[str, list[DecisionTrace]] = {}
+    for trace in traces:
+        if trace.declared is not None:
+            groups.setdefault(trace.declared, []).append(trace)
+    return {
+        name: {
+            "decisions": len(group),
+            "share": len(group) / len(traces),
+            "auto": sum(t.tier == "auto" for t in group) / len(group),
+            "auto_error": auto_error(group).as_dict(),
+        }
+        for name, group in sorted(groups.items())
+    }
+
+
 def _first(days: Sequence[int]) -> int | None:
     return min(days) if days else None
 
@@ -98,6 +115,8 @@ def analyze_question(run: QuestionRun, result: SimulationResult) -> dict[str, An
             continue
         traces = [t for d in days for t in by_day.get(d, [])]
         phases[phase] = {"first_day": days[0] + 1, "last_day": days[-1] + 1, **summarize(traces)}
+        if cfg.segments:
+            phases[phase]["declared"] = summarize_declared(traces)
 
     daily = []
     for day in range(cfg.days):
@@ -150,6 +169,7 @@ def analyze_question(run: QuestionRun, result: SimulationResult) -> dict[str, An
     return {
         "question": run.question.key,
         "kind": run.question.kind,
+        "segment_by": run.question.segment_by.field if run.question.segment_by else None,
         "policy": policy.model_dump(mode="json") if policy else None,
         "phases": phases,
         "findings": findings,
@@ -190,6 +210,7 @@ def analyze(result: SimulationResult) -> dict[str, Any]:
             "refit_every_days": cfg.refit_every_days,
             "min_improvement": cfg.min_improvement,
             "improvement_confidence": cfg.improvement_confidence,
+            "segments": cfg.segments,
             "start": cfg.start.isoformat(),
         },
         "database_url": result.database_url,
@@ -320,6 +341,16 @@ def render_text(report: dict[str, Any]) -> str:
                 f"{_num(p['ece_raw']):>7} {_num(p['ece_calibrated']):>7}  {_err(p['auto_error'])}"
             )
         out.append("")
+        declared = _declared_rows(q)
+        if declared:
+            header = f"  {'phase':<8} {q['segment_by']:<14} {'decisions':>9} {'auto':>6}"
+            out.append(f"{header}  true auto error")
+            for phase, segment, s in declared:
+                out.append(
+                    f"  {phase:<8} {segment:<14} {s['decisions']:>9} {_pct(s['auto']):>6}  "
+                    f"{_err(s['auto_error'])}"
+                )
+            out.append("")
         out.append("  events:")
         out.extend(f"    day {e['day']:>3}  {_event_line(e)}" for e in q["events"])
         out.append("")
@@ -347,6 +378,16 @@ def render_text(report: dict[str, Any]) -> str:
     if report["database_url"]:
         out.append(f"database kept: {report['database_url']}")
     return "\n".join(out).rstrip() + "\n"
+
+
+def _declared_rows(q: dict[str, Any]) -> list[tuple[str, str, dict[str, Any]]]:
+    """``(phase, segment, stats)`` once something is routed, when segments are declared."""
+    return [
+        (name, segment, stats)
+        for name, phase in q["phases"].items()
+        if name != "history"
+        for segment, stats in phase.get("declared", {}).items()
+    ]
 
 
 def _promotion_rule(cfg: dict[str, Any]) -> str:
@@ -395,6 +436,16 @@ def render_markdown(report: dict[str, Any]) -> str:
                 f"{_num(p['ece_raw'])} | {_num(p['ece_calibrated'])} | {_err(p['auto_error'])} |"
             )
         out.append("")
+        declared = _declared_rows(q)
+        if declared:
+            out.append(f"| phase | `{q['segment_by']}` | decisions | auto | true auto error |")
+            out.append("| --- | --- | ---: | ---: | --- |")
+            for phase, segment, s in declared:
+                out.append(
+                    f"| {phase} | {segment} | {s['decisions']} | {_pct(s['auto'])} | "
+                    f"{_err(s['auto_error'])} |"
+                )
+            out.append("")
         out.append("Events:")
         out.append("")
         out.extend(f"- day {e['day']}: {_event_line(e)}" for e in q["events"])
@@ -410,6 +461,7 @@ __all__ = [
     "render_markdown",
     "render_text",
     "summarize",
+    "summarize_declared",
 ]
 
 

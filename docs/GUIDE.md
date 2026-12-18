@@ -18,6 +18,7 @@ statistics behind each step, see [STATISTICS.md](STATISTICS.md).
 - [Calibrators and the refit job](#calibrators-and-the-refit-job)
 - [Thresholds and conformal sets](#thresholds-and-conformal-sets)
 - [Routing tiers](#routing-tiers)
+  - [Segments](#segments)
 - [Review queue](#review-queue)
 - [Drift monitoring](#drift-monitoring)
 - [Shadow mode](#shadow-mode)
@@ -671,7 +672,8 @@ Policy fields (all optional): `max_error_rate` (0.05), `confidence` (0.95), `bou
 (true), `verify_max_error_rate` (unset: no verify threshold), `verify_sample_rate` (0.05),
 `conformal_alpha` (unset: no answer sets), `conformal_method` (`lac`),
 `label_maturity_hours` (unset: every labeled decision counts; see
-[label delay](#label-delay)) and `calibrator_promotion` (unset or `log_loss`: refits
+[label delay](#label-delay)), `min_segment_labeled` (unset: segments are not gated; see
+[segments](#segments)) and `calibrator_promotion` (unset or `log_loss`: refits
 promote on held-out log loss; `routing`: on the auto tier this policy would give, see
 [promotion on the routing tail](#promotion-on-the-routing-tail)). `defaults` is
 merged into every question's policy; a `default` policy covers questions that are not
@@ -679,6 +681,83 @@ listed (without one they always go to a human). `dgate routing check` validates 
 against the catalog and flags policies for unknown questions. A running server caches each
 question's rule and calibrator for `DGATE_ROUTING_CACHE_TTL_S` seconds; a refresh, refit or
 activation through the API clears the cache at once.
+
+### Segments
+
+One threshold meets the error budget over all of a question's traffic together. That can
+hide a kind of input the model is much worse at, and it says nothing about a kind it has
+never been checked on. If a field of the input tells such kinds apart, declare it:
+
+```yaml
+questions:
+  - id: refund.eligible
+    kind: predicate
+    prompt: Is this refund request eligible under the returns policy? Answer true or false.
+    segment_by:
+      field: category        # a key of the input, or a dotted path such as customer.tier
+      values: [apparel, electronics, home, grocery, digital]
+```
+
+The list is closed: any other value, or a missing field, is the segment `_other`, so free
+text cannot create segments and a new product line is visible as "not declared". Each
+decision stores its segment, so this also works with `DGATE_STORE_INPUTS=false`. Declaring
+segments does three things:
+
+- **Metrics.** `dgate calibration report --by segment` and `?group_by=segment`.
+- **Calibration.** Refits get one more candidate, `segmented`: the best pooled calibrator
+  plus a correction (a slope and a shift in log-odds) for each segment with at least 30
+  training labels, shrunk towards no correction so that a small segment stays close to the
+  rest of the traffic. `auto` picks it only if it beats the pooled calibrator on the
+  held-out decisions with 95% confidence (paired); `--method segmented` skips that check,
+  but the fit must still beat the active calibrator. Other segments, and decisions without
+  one, get the pooled probability.
+- **Routing**, if the policy sets `min_segment_labeled`. A decision that clears the auto
+  threshold is then automated only if its segment is. Otherwise it goes to `verify`, where
+  its answer becomes a label. A segment is held back while it has fewer eligible labeled
+  decisions than `min_segment_labeled` (those are also left out of threshold selection), or
+  when its decisions above the threshold are wrong more often than the budget allows, at the
+  policy's confidence.
+
+For a question that is already running, `dgate segments backfill` gives earlier decisions
+their segment from the stored inputs. A real run on 35 days of simulated refund history
+(`dgate simulate run -d refund --drift-days 0 --database-url ...`), with the catalog above
+and a policy with a 10% budget and `min_segment_labeled: 50`:
+
+```console
+$ uv run dgate segments backfill
+refund.eligible@v1: 7000 decision(s) given a segment
+$ uv run dgate calibration report --by segment
+question                     segment             n    acc   conf    ECE       ECE 95%    MCE  Brier logloss
+refund.eligible@v1           apparel          1625  0.962  0.997  0.036             -  0.263  0.037   0.228
+refund.eligible@v1           digital           437  0.831  0.972  0.141             -  0.171  0.158   0.711
+refund.eligible@v1           electronics      1097  0.973  0.997  0.025             -  0.167  0.026   0.157
+refund.eligible@v1           grocery           457  0.950  0.996  0.049             -  0.114  0.050   0.307
+refund.eligible@v1           home              937  0.965  0.997  0.032             -  0.084  0.035   0.228
+$ uv run dgate calibrators refit refund.eligible
+refund.eligible@v1           rejected   n=4553   isotonic held-out log loss 0.1926 does not beat active v1 (isotonic) 0.1923  [v4 f67fd031-850e-4062-a36c-20267a3e4bb2]
+$ uv run dgate routing refresh refund.eligible
+refund.eligible@v1: auto 0.6667, verify 0.6667, answer sets no (1613 of 4553 labeled decisions used)
+  scores from calibrator v1 (isotonic); auto: accept score >= 0.6667: 100.0% of decisions, precision 0.9479 (1529/1613), 95% lower bound 0.9379 >= target 0.9000; not automated: digital (25 of 140 above the threshold were wrong, over the 10.0% budget); verify: accept score >= 0.6667: 100.0% of decisions, precision 0.9479 (1529/1613), 95% lower bound 0.9379 >= target 0.7500
+```
+
+Digital items were wrong 18% of the time inside an auto tier that met its 10% budget. The
+refit did not take the corrections: they improved held-out log loss by 0.0017 (95% lower
+bound -0.0004), not clearly enough. The gate does not depend on that, and holds the segment
+back anyway. The evidence per segment is in the rule's `evaluation.segments`.
+
+Things to know before turning the gate on:
+
+- Decisions made before the declaration have no segment until the backfill, and labels
+  without a segment do not count. Until the next refresh nothing is automated, because the
+  policy changed; a rule with no evidence about segments automates none of them.
+- Held-back segments cost reviewer time: everything in them that cleared the threshold is
+  now verified.
+- A segment that is not held back has no guarantee of its own, only no evidence against it
+  ([STATISTICS.md](STATISTICS.md#10-segments)).
+- Drift checks that read labels (outcome mix, ECE, auto error) look only at the automated
+  segments while the gate is on, because a held-back segment is labeled in full and the auto
+  tier is only sampled. The score PSI still covers all traffic.
+- Shadow comparisons and promotion on the routing tail do not use segments.
 
 ## Review queue
 
@@ -1112,7 +1191,9 @@ What it shows:
 Options: `--dataset/-d` (repeatable), `--per-day`, `--history-days`, `--steady-days`,
 `--drift-days`, `--seed`, `--overconfidence`, `--reviewer-accuracy`, `--outcome-rate`,
 `--outcome-delay-days`, `--refit-every`, `--min-improvement` and `--improvement-confidence`
-(the refit promotion rule), `--routing` (defaults to the example policies; a policy's
+(the refit promotion rule), `--segments` (declare the refund category and the ticket channel
+as [segments](#segments), gate them, and report the true error of each; see the
+[seed-7 report](reports/simulation-segments-seed-7.md)), `--routing` (defaults to the example policies; a policy's
 `calibrator_promotion: routing` applies to the simulated refits),
 `--database-url` (must hold no decisions for the simulated questions; afterwards `dgate
 serve` against it shows the whole history), `--markdown` and `--json`.

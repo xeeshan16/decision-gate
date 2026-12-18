@@ -1,5 +1,5 @@
 """Declared segments: the catalog, storage and backfill, per-segment calibration, the routing
-gate and drift checks."""
+gate, drift checks and the simulator."""
 
 from __future__ import annotations
 
@@ -53,6 +53,8 @@ from decision_gate.selection import (
     reuses_training_data,
     segment_evidence,
 )
+from decision_gate.simulator.engine import SimulationConfig, default_routing, simulate
+from decision_gate.simulator.report import analyze, render_markdown, render_text
 from tests.test_drift import with_monitor
 from tests.test_refit import BASE, _insert, run
 from tests.test_selection import analyze as with_analyzer
@@ -769,3 +771,51 @@ class TestDrift:
         assert "250 eligible labeled decisions in the window" in record.action_reason
         assert rule.auto_threshold is None
         assert automated_segments(rule) == {"pro"}  # kept for the next check
+
+
+# --- The simulator ------------------------------------------------------------------------------
+
+
+class TestSimulator:
+    def test_declared_segments(self) -> None:
+        config = SimulationConfig(
+            datasets=("refund",), per_day=100, history_days=9, steady_days=3, drift_days=3,
+            refit_every_days=3, segments=True,
+        )  # fmt: skip
+        result = run(simulate(config))
+        assert result.routing == default_routing(segments=True)
+        refund = result.runs[QID]
+        assert {t.declared for t in refund.traces if t.day < 12} == {
+            "apparel", "electronics", "home", "grocery", "digital",
+        }  # fmt: skip
+        # The marketplace line appears with the drift. Nobody declared it, so it is
+        # '_other', which has no labels yet, and none of it is automated.
+        novel = [t for t in refund.traces if t.declared == OTHER_SEGMENT]
+        assert len(novel) > 30
+        assert {t.segment for t in novel} == {"novel"}
+        assert all(t.tier != "auto" for t in novel)
+        assert any(t.tier == "auto" for t in refund.traces)
+
+        report = analyze(result)
+        question = report["questions"][0]
+        assert (report["config"]["segments"], question["segment_by"]) == (True, "category")
+        declared = question["phases"]["drift"]["declared"]
+        assert declared[OTHER_SEGMENT]["auto"] == 0.0
+        assert sum(s["decisions"] for s in declared.values()) == 300
+        assert sum(s["share"] for s in declared.values()) == pytest.approx(1.0)
+        text, markdown = render_text(report), render_markdown(report)
+        assert "category       decisions" in text
+        assert f"| drift | {OTHER_SEGMENT} |" in markdown
+        assert f"| history | {OTHER_SEGMENT} |" not in markdown
+
+    def test_off_by_default(self) -> None:
+        assert "min_segment_labeled" not in json.dumps(
+            [p.stored() for p in default_routing().questions.values()]
+        )
+        result = runner.invoke(
+            cli,
+            ["simulate", "run", "--quiet", "-d", "refund", "-n", "5", "--history-days", "1",
+             "--steady-days", "1", "--drift-days", "0", "--segments"],
+        )  # fmt: skip
+        assert result.exit_code == 0, result.output
+        assert "steady   apparel" in result.output

@@ -86,6 +86,16 @@ jobs:
           jq -e '[.questions[].phases | .steady.tiers.auto, .drift.tiers.auto] | max > 0' sim.json
           uv run dgate simulate export refund -n 3 | jq -e -s 'length == 3'
 
+      - name: Segments hold back what nobody has labeled
+        run: |
+          # The marketplace line appears with the drift and is not declared: it is the
+          # segment "_other", and none of it may be automated.
+          uv run dgate simulate run -d refund --segments -n 150 --history-days 14 \
+            --steady-days 3 --drift-days 3 --quiet --json segments.json
+          jq -e '.questions[0].phases | .steady.tiers.auto > 0
+            and .drift.declared._other.decisions > 0 and .drift.declared._other.auto == 0' \
+            segments.json
+
       - name: Smoke test the API against PostgreSQL
         env:
           DGATE_DATABASE_URL: ${{ env.DGATE_TEST_DATABASE_URL }}

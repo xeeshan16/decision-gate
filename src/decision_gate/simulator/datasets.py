@@ -16,6 +16,11 @@ Segments:
 * ``easy``: clear-cut items;
 * ``hard``: items near a policy boundary or with ambiguous wording;
 * ``novel``: items from a part of the world that appeared only after drift.
+
+These are hidden from the gate, which would not know them in production either. With
+``declare_segments`` a question declares a field the gate *can* see: the refund category,
+which says a lot about how hard an item is (every digital item is a boundary case, and the
+marketplace line appears only after drift), and the ticket channel, which says nothing.
 """
 
 from __future__ import annotations
@@ -27,7 +32,7 @@ from typing import Any, Literal, Protocol
 import numpy as np
 
 from decision_gate.backends.base import AnyQuestion
-from decision_gate.questions import Answer, ChoiceQuestion, PredicateQuestion
+from decision_gate.questions import Answer, ChoiceQuestion, PredicateQuestion, SegmentBy
 
 Segment = Literal["easy", "hard", "novel"]
 SEGMENTS: tuple[Segment, ...] = ("easy", "hard", "novel")
@@ -111,12 +116,15 @@ class RefundDataset:
 
     name = "refund"
 
-    def __init__(self) -> None:
+    def __init__(self, *, declare_segments: bool = False) -> None:
         self.question = PredicateQuestion(
             id="refund.eligible",
             prompt="Is this refund request eligible under the returns policy? Answer true or "
             "false.",
             description="Synthetic refund-eligibility check (simulator).",
+            segment_by=SegmentBy(field="category", values=tuple(REFUND_CATEGORIES))
+            if declare_segments
+            else None,
         )
 
     def generate(self, rng: np.random.Generator, item_id: str, *, drifted: bool) -> Item:
@@ -204,12 +212,15 @@ class TicketDataset:
 
     name = "ticket"
 
-    def __init__(self) -> None:
+    def __init__(self, *, declare_segments: bool = False) -> None:
         self.question = ChoiceQuestion(
             id="ticket.queue",
             prompt="Which support queue should handle this ticket?",
             options=QUEUES,
             description="Synthetic ticket triage (simulator).",
+            segment_by=SegmentBy(field="channel", values=tuple(CHANNELS))
+            if declare_segments
+            else None,
         )
 
     def generate(self, rng: np.random.Generator, item_id: str, *, drifted: bool) -> Item:
@@ -244,9 +255,9 @@ DATASETS: dict[str, type[RefundDataset] | type[TicketDataset]] = {
 }
 
 
-def make_dataset(name: str) -> Dataset:
+def make_dataset(name: str, *, declare_segments: bool = False) -> Dataset:
     try:
-        return DATASETS[name]()
+        return DATASETS[name](declare_segments=declare_segments)
     except KeyError:
         raise ValueError(f"unknown dataset {name!r}; choose from {sorted(DATASETS)}") from None
 
