@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Review queue · decision-gate</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="review/app.css">
+<script src="review/app.js" defer></script>
+</head>
+<body>
+<header>
+  <h1>Review queue</h1>
+  <label>Reviewer
+    <input id="reviewer" type="text" maxlength="200" autocomplete="username" spellcheck="false"
+      placeholder="your name">
+  </label>
+</header>
+<noscript><p>This page needs JavaScript. The same queue is available through
+  <code>/v1/reviews</code> and <code>dgate reviews</code>.</p></noscript>
+<main>
+  <section id="queues" aria-labelledby="queues-title">
+    <h2 id="queues-title">Waiting</h2>
+    <div id="backlog"></div>
+    <div id="filters">
+      <label>Question <select id="question"><option value="">All questions</option></select></label>
+      <label>Tier
+        <select id="tier">
+          <option value="">Both tiers</option>
+          <option value="verify">verify</option>
+          <option value="human">human</option>
+        </select>
+      </label>
+    </div>
+    <button id="next" type="button" class="primary">Claim next</button>
+    <label class="check"><input id="keep-going" type="checkbox" checked>
+      Claim the next item after each answer</label>
+    <p class="keys"><kbd>n</kbd> claim next · <kbd>1</kbd>–<kbd>9</kbd> pick an answer ·
+      <kbd>Enter</kbd> record it · <kbd>s</kbd> skip</p>
+  </section>
+  <section id="work" aria-label="Current item">
+    <div id="message" role="status" hidden></div>
+    <div id="item"></div>
+  </section>
+</main>
+</body>
+</html>

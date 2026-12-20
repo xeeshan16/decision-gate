@@ -48,6 +48,7 @@ dev = [
     "aiosqlite>=0.20",
     "mypy>=1.13",
     "opentelemetry-sdk>=1.45.1",
+    "playwright>=1.49",
     "pytest>=8.3",
     "pytest-asyncio>=0.24",
     "pytest-cov>=6.0",

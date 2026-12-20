@@ -60,6 +60,7 @@ from decision_gate.resilience import (
     RateLimiter,
     retry_after_header,
 )
+from decision_gate.review_ui import review_ui_router
 from decision_gate.reviews import Clock, ReviewService, utc_now
 from decision_gate.reviews_api import reviews_router
 from decision_gate.routing import Router, RoutingConfig, RoutingRefresher, Tier, load_routing
@@ -888,6 +889,8 @@ def create_app(
         clock=clock,
     )
     app.include_router(reviews_router(review_service))
+    if settings.review_ui_enabled:
+        app.include_router(review_ui_router())
     app.include_router(gating_router(catalog, analyzer))
     app.include_router(
         routing_router(

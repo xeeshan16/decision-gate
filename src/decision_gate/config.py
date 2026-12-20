@@ -44,6 +44,7 @@ class Settings(BaseSettings):
         gt=0,
         description="How long a claim lasts before the item returns to the queue.",
     )
+    review_ui_enabled: bool = Field(default=True, description="Serve the reviewer page, /review.")
     drift_webhook_url: str | None = Field(
         default=None, description="Where drift alerts are POSTed. Unset: alerts are not sent."
     )
