@@ -18,7 +18,7 @@ from __future__ import annotations
 import math
 import statistics
 import uuid
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
@@ -26,6 +26,7 @@ from typing import Any, Literal
 from decision_gate.bounds import interval
 from decision_gate.db.models import DecisionRecord, OutcomeRecord, ReviewItemRecord
 from decision_gate.db.repository import (
+    BacklogRow,
     ReviewNotFoundError,
     ReviewRepository,
     ReviewStatRow,
@@ -143,8 +144,10 @@ class ReviewService:
         question_id: str | None = None,
         tier: ReviewTier | None = None,
         lease_minutes: float | None = None,
+        exclude: Collection[uuid.UUID] = (),
     ) -> tuple[ReviewItemRecord, DecisionRecord] | None:
-        """Claim the most urgent available item (earliest deadline first)."""
+        """Claim the most urgent available item (earliest deadline first) that is not in
+        ``exclude``."""
         now = self.now()
         item = await self._repository.claim_next(
             reviewer,
@@ -152,6 +155,7 @@ class ReviewService:
             lease_until=self._lease(now, lease_minutes),
             question_id=question_id,
             tier=tier,
+            exclude=exclude,
         )
         return None if item is None else await self._with_decision(item.id)
 
@@ -237,6 +241,10 @@ class ReviewService:
     ) -> list[QueueStats]:
         rows = await self._repository.stat_rows(question_id=question_id, since=since)
         return summarize(rows, self.now())
+
+    async def backlog(self) -> list[BacklogRow]:
+        """Unresolved items per question version and tier, counted by the database."""
+        return await self._repository.backlog(now=self.now())
 
     async def backfill(self, batch: int = 1000) -> int:
         """Enqueue verify and human decisions stored before the queue existed.

@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from sqlalchemy import and_, case, delete, func, not_, or_, select, update
+from sqlalchemy import ColumnElement, and_, case, delete, func, not_, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -1018,6 +1018,19 @@ class ReviewStatRow:
     agreed: bool | None
 
 
+@dataclass(frozen=True, slots=True)
+class BacklogRow:
+    """Unresolved items of one question version and tier, counted by the database."""
+
+    question_id: str
+    question_version: int
+    tier: str
+    available: int
+    claimed: int
+    overdue: int
+    oldest_created_at: datetime
+
+
 class ReviewRepository:
     """The human review queue.
 
@@ -1106,8 +1119,12 @@ class ReviewRepository:
         lease_until: datetime,
         question_id: str | None = None,
         tier: str | None = None,
+        exclude: Collection[uuid.UUID] = (),
     ) -> ReviewItemRecord | None:
         """Claim the available item with the earliest deadline, or return ``None``.
+
+        ``exclude`` leaves out items the reviewer skipped: a released item keeps its
+        deadline, so without it the next claim would hand the same one back.
 
         On PostgreSQL the candidate row is locked with ``SKIP LOCKED``, so concurrent
         reviewers each get a different item instead of queueing on the same one. The
@@ -1129,6 +1146,8 @@ class ReviewRepository:
                     query = query.where(ReviewItemRecord.question_id == question_id)
                 if tier is not None:
                     query = query.where(ReviewItemRecord.tier == tier)
+                if exclude:
+                    query = query.where(ReviewItemRecord.id.not_in(exclude))
                 candidate = await session.scalar(query)
                 if candidate is None:
                     return None
@@ -1270,6 +1289,58 @@ class ReviewRepository:
                     f"an outcome for decision {item.decision_id} was recorded concurrently"
                 ) from exc
             return item, outcome, True
+
+    async def backlog(self, *, now: datetime) -> list[BacklogRow]:
+        """What is waiting right now, aggregated in SQL over unresolved items only.
+
+        Unlike :meth:`stat_rows` this never reads resolved history, so it stays cheap
+        enough for every open reviewer page to poll.
+        """
+
+        def total(condition: ColumnElement[bool]) -> ColumnElement[int]:
+            return func.sum(case((condition, 1), else_=0))
+
+        available = _available(now)
+        query = (
+            select(
+                ReviewItemRecord.question_id,
+                ReviewItemRecord.question_version,
+                ReviewItemRecord.tier,
+                total(available),
+                total(not_(available)),
+                total(ReviewItemRecord.due_at < now),
+                func.min(ReviewItemRecord.created_at),
+            )
+            .where(ReviewItemRecord.status.in_(UNRESOLVED))
+            .group_by(
+                ReviewItemRecord.question_id,
+                ReviewItemRecord.question_version,
+                ReviewItemRecord.tier,
+            )
+            .order_by(
+                ReviewItemRecord.question_id,
+                ReviewItemRecord.question_version,
+                ReviewItemRecord.tier,
+            )
+        )
+        async with self._sessions() as session:
+            result = await session.execute(query)
+            rows: list[BacklogRow] = []
+            for row in result.all():
+                oldest = _aware(row[6])
+                assert oldest is not None
+                rows.append(
+                    BacklogRow(
+                        question_id=row[0],
+                        question_version=int(row[1]),
+                        tier=row[2],
+                        available=int(row[3]),
+                        claimed=int(row[4]),
+                        overdue=int(row[5]),
+                        oldest_created_at=oldest,
+                    )
+                )
+            return rows
 
     async def stat_rows(
         self, *, question_id: str | None = None, since: datetime | None = None

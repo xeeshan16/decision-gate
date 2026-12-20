@@ -812,3 +812,88 @@ def test_cli_backfill_and_empty_stats(database_url: str) -> None:
     result = invoke("backfill", database_url=database_url)
     assert result.exit_code == 0, result.output
     assert result.output.strip() == "enqueued 1 decision(s)"
+
+
+# --- What the reviewer page needs -----------------------------------------------------------
+
+
+def test_a_skipped_item_is_not_handed_straight_back(database_url: str, client: TestClient) -> None:
+    now = datetime.now(UTC)
+    first = make_decision("human", created_at=now - timedelta(minutes=10))
+    second = make_decision("human", created_at=now)
+    for decision in (first, second):
+        enqueue(database_url, decision)
+
+    skipped = claim_next(client, "ann")
+    assert skipped["decision_id"] == str(first.id)
+    client.post(f"/v1/reviews/{skipped['id']}/release", json={"reviewer": "ann"})
+    # Its deadline hasn't changed, so on its own the queue offers it again.
+    again = claim_next(client, "ann")
+    assert again["id"] == skipped["id"]
+    client.post(f"/v1/reviews/{skipped['id']}/release", json={"reviewer": "ann"})
+
+    other = claim_next(client, "ann", exclude=[skipped["id"]])
+    assert other["decision_id"] == str(second.id)
+    nothing = client.post(
+        "/v1/reviews/claim", json={"reviewer": "ann", "exclude": [skipped["id"], other["id"]]}
+    )
+    assert nothing.status_code == 204
+    # Only this reviewer's request leaves it out.
+    assert claim_next(client, "bob")["id"] == skipped["id"]
+
+
+def test_the_exclude_list_is_bounded(client: TestClient) -> None:
+    ids = [str(uuid.uuid4()) for _ in range(201)]
+    over = client.post("/v1/reviews/claim", json={"reviewer": "ann", "exclude": ids})
+    assert over.status_code == 422
+    within = client.post("/v1/reviews/claim", json={"reviewer": "ann", "exclude": ids[:200]})
+    assert within.status_code == 204
+
+
+def test_backlog_counts_only_what_is_waiting(
+    database_url: str, client: TestClient, clock: FakeClock
+) -> None:
+    assert client.get("/v1/reviews/backlog").json() == {"queues": []}
+    now = clock.now
+    for decision in (
+        make_decision("verify", created_at=now - timedelta(minutes=90)),  # due 30m ago
+        make_decision("verify", created_at=now - timedelta(minutes=5)),
+        make_decision("human", created_at=now - timedelta(minutes=30)),
+        make_decision("human", question="ticket.queue", answer="billing", created_at=now),
+    ):
+        enqueue(database_url, decision)
+
+    def backlog() -> dict[tuple[str, str], dict[str, Any]]:
+        queues = client.get("/v1/reviews/backlog").json()["queues"]
+        return {(q["question"], q["tier"]): q for q in queues}
+
+    verify = backlog()[("refund.eligible", "verify")]
+    assert (verify["available"], verify["claimed"], verify["overdue"]) == (2, 0, 1)
+    assert verify["question_version"] == 1
+    assert verify["oldest_waiting_minutes"] == pytest.approx(90, abs=0.1)
+
+    # A held item still waits, and still runs late; a lapsed claim is available again.
+    held = claim_next(client, "ann", tier="verify")
+    verify = backlog()[("refund.eligible", "verify")]
+    assert (verify["available"], verify["claimed"], verify["overdue"]) == (1, 1, 1)
+    clock.advance(16)
+    verify = backlog()[("refund.eligible", "verify")]
+    assert (verify["available"], verify["claimed"], verify["overdue"]) == (2, 0, 1)
+
+    # Resolved items leave, and a queue with nothing left is not listed.
+    assert resolve(client, held["id"], reviewer="ann", confirm=True).status_code == 201
+    ticket = claim_next(client, "ann", question="ticket.queue")
+    assert resolve(client, ticket["id"], reviewer="ann", outcome="billing").status_code == 201
+    after = backlog()
+    assert set(after) == {("refund.eligible", "verify"), ("refund.eligible", "human")}
+    assert after[("refund.eligible", "verify")]["overdue"] == 0
+
+    # It agrees with the full statistics, which read the history too.
+    for q in client.get("/v1/reviews/stats").json()["queues"]:
+        row = after.get((q["question"], q["tier"]))
+        if row is None:
+            assert q["available"] == q["claimed"] == 0
+            continue
+        for name in ("available", "claimed", "overdue"):
+            assert q[name] == row[name], name
+        assert q["oldest_waiting_minutes"] == pytest.approx(row["oldest_waiting_minutes"], abs=0.1)

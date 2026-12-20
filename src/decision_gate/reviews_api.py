@@ -36,6 +36,9 @@ LeaseMinutes = Annotated[
 
 T = TypeVar("T")
 
+MAX_EXCLUDE = 200
+"""Most items one claim may leave out."""
+
 
 def _opt(moment: datetime | None) -> datetime | None:
     return None if moment is None else as_utc(moment)
@@ -134,6 +137,11 @@ class ClaimNextIn(BaseModel):
     question: str | None = Field(default=None, description="Only items for this question.")
     tier: ReviewTier | None = Field(default=None, description="Only verify or human items.")
     lease_minutes: LeaseMinutes = None
+    exclude: list[uuid.UUID] = Field(
+        default_factory=list,
+        max_length=MAX_EXCLUDE,
+        description="Items not to hand out, e.g. ones this reviewer released to skip.",
+    )
 
 
 class ClaimIn(BaseModel):
@@ -171,6 +179,16 @@ class ResolveIn(BaseModel):
 class ResolveOut(BaseModel):
     item: ReviewItemOut
     correct: bool = Field(description="Whether the backend's answer matched the resolution.")
+
+
+class BacklogOut(BaseModel):
+    question: str
+    question_version: int
+    tier: ReviewTier
+    available: int
+    claimed: int
+    overdue: int = Field(description="Unresolved items past their deadline now.")
+    oldest_waiting_minutes: float
 
 
 class QueueStatsOut(BaseModel):
@@ -276,6 +294,32 @@ def reviews_router(reviews: ReviewService) -> APIRouter:
             "queues": [QueueStatsOut.from_stats(s) for s in stats],
         }
 
+    @api.get("/backlog")
+    async def review_backlog() -> dict[str, list[BacklogOut]]:
+        """What is waiting now, per question version and tier.
+
+        Counts unresolved items only, so it is cheap to poll; ``/stats`` also reads the
+        resolved history.
+        """
+        rows = await reviews.backlog()
+        now = reviews.now()
+        return {
+            "queues": [
+                BacklogOut(
+                    question=row.question_id,
+                    question_version=row.question_version,
+                    tier=row.tier,
+                    available=row.available,
+                    claimed=row.claimed,
+                    overdue=row.overdue,
+                    oldest_waiting_minutes=max(
+                        0.0, (now - row.oldest_created_at).total_seconds() / 60
+                    ),
+                )
+                for row in rows
+            ]
+        }
+
     @api.post(
         "/claim",
         response_model=ReviewItemOut,
@@ -288,6 +332,7 @@ def reviews_router(reviews: ReviewService) -> APIRouter:
             question_id=request.question,
             tier=request.tier,
             lease_minutes=request.lease_minutes,
+            exclude=request.exclude,
         )
         if found is None:
             return Response(status_code=status.HTTP_204_NO_CONTENT)
