@@ -39,6 +39,8 @@ jobs:
     env:
       # Runs the SQLite tests plus the same suite against real PostgreSQL.
       DGATE_TEST_DATABASE_URL: postgresql+asyncpg://dgate:dgate@localhost:5432/dgate
+      # The reviewer page, in the Chrome the runner image comes with.
+      DGATE_TEST_BROWSER: chrome
     steps:
       - uses: actions/checkout@v4
 
@@ -185,6 +187,7 @@ jobs:
             -H 'content-type: application/json' -d '{"reviewer": "ci", "outcome": "shipping"}' \
             | jq -e '.item.verdict == "decided" and .item.state == "resolved"'
           curl -sf "localhost:8080/v1/decisions/$second" | jq -e '.outcome.source == "review"'
+          curl -sf localhost:8080/v1/reviews/backlog | jq -e '.queues == []'
           curl -sf localhost:8080/v1/reviews/stats \
             | jq -e '.queues[0].resolved == 1 and .queues[0].superseded == 1'
           .venv/bin/dgate reviews backfill | grep -q "enqueued 0"
@@ -247,6 +250,10 @@ jobs:
         run: |
           docker compose logs worker | grep -q '"errors":0'
           test "$(docker compose exec -T api id -u)" = 10001
+          # The reviewer page is in the installed package, not just the source tree.
+          curl -fsS http://localhost:8080/review | grep -q 'src="review/app.js"'
+          curl -fsS http://localhost:8080/review/app.js -o /dev/null
+          curl -fsS http://localhost:8080/review/app.css -o /dev/null
           curl -fsS http://localhost:9102/metrics > worker-metrics.txt
           grep -E '^dgate_worker_passes_total\{result="completed"\} [1-9]' worker-metrics.txt
           grep -E '^dgate_worker_last_pass_errors 0\.0$' worker-metrics.txt

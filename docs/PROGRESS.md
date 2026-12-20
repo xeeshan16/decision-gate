@@ -1289,3 +1289,46 @@ undeclared is automated. CI runs a gated simulation and checks the same.
 
 **Next:** the remaining "What I'd do next" items are a reviewer UI and segments in shadow
 comparisons.
+
+## Maintenance (2026-12-20): a page for the reviewers
+
+The "reviewer UI" item from "What I'd do next". The queue had a complete API and a CLI, but
+the people who are supposed to work it are a support team, and their answers are the labels
+everything else is fitted on.
+
+**What changed**
+
+- **The page**, `/review`: claim, read the input, pick an answer, record it, skip, renew.
+  Static HTML, CSS and JavaScript in the package, no build step and no new runtime
+  dependency. `DGATE_REVIEW_UI_ENABLED=false` turns it off.
+- **It protects the labels.** On `human` items the model's answer, probability and routing
+  reason are hidden until asked for. The answer set is offered first but in the catalog's
+  order, because the stored set is sorted by probability and its order alone names the
+  model's pick; a set of one is hidden with the answer. Nothing is preselected.
+- **`exclude` on `POST /v1/reviews/claim`.** A released item keeps its deadline, so
+  "release, then claim next" handed the same item straight back. Skipping needed this, for
+  any client.
+- **`GET /v1/reviews/backlog`.** Every open page polls the backlog, and `/stats` loads the
+  whole history to compute it. The new endpoint aggregates unresolved items in SQL. On
+  PostgreSQL 16 with 200,000 resolved items and 40 waiting it answered in 3 to 6 ms, `/stats`
+  in 1.6 to 1.7 s (three requests each, one machine).
+- **A strict content security policy** on the page, with trusted types, since it shows
+  untrusted input to a person.
+
+**Checks:** `tests/test_review_page.py` drives the page in Chromium against a live server:
+blind and verify items, scores and their range, the keyboard, filters, skipping, a reload
+mid-item, an outcome arriving from elsewhere, renewing with a half-made answer, the API going
+away, hostile input, a question gone from the catalog, inputs that aren't stored, and a phone
+width. `tests/test_reviews.py` covers the two API additions on SQLite and PostgreSQL. CI runs
+both, in the runner's Chrome, and checks that the built image serves the page.
+
+**Known limits**
+
+- No authentication, as in the rest of the API: the reviewer is whatever name was typed.
+- Hiding the model's answer is the page's default, not a control, and whether it was
+  revealed is not recorded, so assisted labels can't be told from blind ones.
+- Skipped items are remembered until the page is reloaded.
+- `/stats` still reads the whole history; use `?since=` on a large one.
+
+**Next:** the remaining "What I'd do next" items are reviewer identity from an authenticating
+proxy, and segments in shadow comparisons.

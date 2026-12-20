@@ -27,11 +27,13 @@ The HTTP endpoints, every configuration variable and the question catalog format
 | `GET /v1/routing/status` | Per question version: its policy, its active rule and whether the rule is `current`, or why decisions are going to a human (`no_policy`, `no_rule`, `policy_changed`, `calibrator_changed`) |
 | `GET /v1/routing/rules`, `GET /v1/routing/rules/{id}` | Rule history, newest first (`?question=`, `?version=`, `?status=` filter) |
 | `GET /v1/reviews`, `GET /v1/reviews/{id}` | Review items with the decision a reviewer needs (answer, calibrated probability, answer set, input), earliest deadline first (`?state=available\|claimed\|resolved\|superseded`, `?question=`, `?tier=`, `?claimed_by=`, `?overdue=`) |
-| `POST /v1/reviews/claim` | Claim the most urgent available item (`{"reviewer", "question"?, "tier"?, "lease_minutes"?}`); `204` when nothing is waiting |
+| `GET /v1/reviews/backlog` | What is waiting now, per question version and tier: available, claimed, overdue, oldest. Counts unresolved items only, so it is cheap to poll |
+| `POST /v1/reviews/claim` | Claim the most urgent available item (`{"reviewer", "question"?, "tier"?, "lease_minutes"?, "exclude"?}`); `exclude` lists up to 200 item ids not to hand out, such as ones the reviewer skipped. `204` when nothing is waiting |
 | `POST /v1/reviews/{id}/claim`, `POST /v1/reviews/{id}/release` | Claim (or renew) one item; give it back. `404` unknown, `409` held by someone else, resolved or superseded |
 | `POST /v1/reviews/{id}/resolve` | Resolve with `{"reviewer", "outcome"}` or `{"reviewer", "confirm": true}`; the answer becomes the decision's outcome. `201` resolved, `200` same resolution replayed, `409` conflict, `422` invalid answer |
 | `GET /v1/reviews/stats` | Backlog, overdue count, SLA hit rate, median and p90 resolution time, and backend agreement with a Wilson interval, per question version and tier (`?question=`, `?since=`) |
 | `POST /v1/reviews/backfill` | Enqueue verify and human decisions recorded before the queue existed |
+| `GET /review` | The [reviewer page](GUIDE.md#the-reviewer-page), with `/review/app.js` and `/review/app.css` |
 | `POST /v1/drift/check` | Run drift checks for one question (`{"question": ...}`) or every monitored one (`{}`); tightens routing and sends alerts per the drift policy. `404` unknown or unmonitored question |
 | `GET /v1/drift/status` | The latest drift check of every monitored question version |
 | `GET /v1/drift/checks`, `GET /v1/drift/checks/{id}` | Check history with every signal, the action taken and the alert outcome, newest first (`?question=`, `?version=`, `?status=`) |
@@ -51,6 +53,7 @@ The HTTP endpoints, every configuration variable and the question catalog format
 | `DGATE_REVIEW_VERIFY_SLA_MINUTES` | `60` | Deadline for resolving a verify item |
 | `DGATE_REVIEW_HUMAN_SLA_MINUTES` | `240` | Deadline for resolving a human item |
 | `DGATE_REVIEW_CLAIM_MINUTES` | `15` | How long a claim lasts before the item returns to the queue |
+| `DGATE_REVIEW_UI_ENABLED` | `true` | Serve the reviewer page at `/review` |
 | `DGATE_DRIFT_WEBHOOK_URL` | unset | Where drift alerts are POSTed; unset means checks record `unconfigured` |
 | `DGATE_DRIFT_WEBHOOK_SECRET` | unset | HMAC-SHA256 key for the `X-Dgate-Signature` header |
 | `DGATE_DRIFT_WEBHOOK_TIMEOUT_S` | `5` | Time limit for one webhook attempt |

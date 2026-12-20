@@ -20,6 +20,7 @@ statistics behind each step, see [STATISTICS.md](STATISTICS.md).
 - [Routing tiers](#routing-tiers)
   - [Segments](#segments)
 - [Review queue](#review-queue)
+  - [The reviewer page](#the-reviewer-page)
 - [Drift monitoring](#drift-monitoring)
 - [Shadow mode](#shadow-mode)
 - [Simulator](#simulator)
@@ -847,6 +848,50 @@ What it shows, and what it does not:
 `POST /v1/reviews/backfill` (or `dgate reviews backfill`) enqueues verify and human
 decisions recorded before the queue existed; their deadlines count from the decision time,
 so they arrive overdue, which is the truth about how long they waited.
+
+### The reviewer page
+
+`/review` is a page for the people who work the queue. It is a plain client of the API
+above: three static files served by the same process, no build step, no extra state.
+
+![The reviewer page with a claimed support ticket](images/review-page.png)
+
+Enter a name, optionally pick a question or tier, and claim. The page shows the question, the
+decision's input and the answers to choose from; recording one resolves the item. `n` claims
+the next item, `1`-`9` pick an answer, `Enter` records it and `s` skips.
+
+Some of what it does is there to protect the labels, because calibration is fitted on them:
+
+- **The model's answer is hidden on `human` items.** These are decided from scratch, and a
+  person who has seen an answer tends to agree with it. "Show it" reveals the answer, its
+  probability and the routing reason; after recording, the page says what the model had said.
+  `verify` items show the answer from the start, since confirming it is the task.
+- **The answer set is offered first, without giving the answer away.** Answers in the
+  conformal set are highlighted, in the catalog's order: the stored set is sorted by
+  probability, so its own order would name the model's pick. A set with one answer *is* the
+  pick, so on a `human` item it stays hidden too, and a set of every answer is not marked.
+- **Nothing is preselected**, and picking is separate from recording, because a recorded
+  answer can't be changed.
+
+And some is there because several people share a queue:
+
+- **Skipping doesn't loop.** A released item keeps its deadline, so it would be the next one
+  claimed again. The page sends the items skipped since it was loaded as `exclude`; they stay
+  available to everyone else, and it offers them again once nothing else is waiting.
+- **The claim is visible.** The page counts the lease down and "Keep it longer" renews it
+  without losing a half-written answer. After a reload it goes on with the item in hand.
+- **A lost item is said.** If somebody else took the item, or its outcome arrived from
+  elsewhere, the page says that the answer was not recorded, and why.
+
+Inputs are untrusted text shown to a person, so the page builds everything from text nodes,
+and its content security policy allows no inline code, no HTML strings (trusted types), no
+other origins and no framing.
+
+**What it does not do.** The API has no authentication, and neither does the page: the
+reviewer's name is whatever was typed. Put both behind a proxy that authenticates people
+before anyone outside your team can reach them, or turn the page off with
+`DGATE_REVIEW_UI_ENABLED=false`. Hiding the model's answer is a default and not a control:
+it is in the API's response, and whether it was revealed is not recorded.
 
 ## Drift monitoring
 

@@ -181,6 +181,8 @@ traffic in **shadow mode** and be compared with the primary on the same labeled 
 - Routing tiers from a per-question policy, stored as audited rules.
 - Review queue: SLA deadlines, leased claims with `SKIP LOCKED`, resolution as outcome,
   backlog, SLA and agreement statistics.
+- A [reviewer page](docs/GUIDE.md#the-reviewer-page) at `/review` to work that queue in a
+  browser. It hides the model's answer on `human` items until the reviewer asks for it.
 - Drift monitoring with automatic tightening or suspension and signed webhook alerts.
 - Shadow mode, live or replayed over stored decisions, with a promote / keep /
   insufficient verdict.
@@ -291,6 +293,12 @@ Retrying with the same `Idempotency-Key` returns the stored decision (`200` inst
 `201`). From here, outcomes, refits, routing refreshes, the review queue and drift checks
 are walked through with real output in the [guide](docs/GUIDE.md).
 
+That decision is now waiting for a person. Open <http://localhost:8080/review>, enter a name
+and claim it; the answer you record becomes its outcome. The same page on a demo database
+with some tickets in it, right after one was answered:
+
+![The reviewer page: queues with their backlog on the left; on the right a support ticket, the model's answer hidden, and the five queues to choose from](docs/images/review-page.png)
+
 ### Run the whole stack (Docker Compose)
 
 ```bash
@@ -349,6 +357,7 @@ src/decision_gate/
   conformal.py          split-conformal answer sets
   routing.py            tiers, rules, staleness
   reviews.py            review queue
+  review_ui/            the reviewer page (static HTML, CSS and JavaScript, no build step)
   drift.py, drift_monitor.py, alerts.py    drift signals, actions, webhooks
   shadow*.py            shadow candidates and the paired comparison
   simulator/            synthetic datasets, simulated model, clock and reports
@@ -378,10 +387,18 @@ schema):
 DGATE_TEST_DATABASE_URL=postgresql+asyncpg://dgate:dgate@localhost:5432/dgate_test uv run pytest
 ```
 
+The reviewer page is tested in a real browser when `DGATE_TEST_BROWSER` names one: `chrome`
+for an installed Google Chrome, or the path of a Chromium executable.
+
+```bash
+DGATE_TEST_BROWSER=chrome uv run pytest tests/test_review_page.py
+```
+
 CI runs on every push:
 
 - **check** (Python 3.12 and 3.13, PostgreSQL 17 service): ruff, mypy (strict), the test
-  suite on SQLite and PostgreSQL with a 95% coverage floor (measured on 3.13), `uv build`,
+  suite on SQLite and PostgreSQL with a 95% coverage floor (measured on 3.13) and the
+  reviewer page in Chrome, `uv build`,
   CLI smoke tests, a short simulation against PostgreSQL, one with segments that checks
   nothing unlabeled is automated, and an API smoke test covering idempotent replay,
   outcomes over HTTP and JSON Lines, calibration metrics, refit, threshold selection,
@@ -398,9 +415,9 @@ CI runs on every push:
 
 ## What I'd do next
 
-- **A reviewer UI.** The queue has a complete API (claim, release, resolve, stats) but no
-  front end; a small page per question with the answer set highlighted would make it
-  usable by a support team.
+- **Reviewer identity.** A reviewer is whatever name the client sends, on the page and in
+  the API. Taking it from a header set by an authenticating proxy would make "resolved by"
+  evidence rather than a claim.
 - **Segments in shadow comparisons.** Shadow mode and routing-tail promotion still compare
   auto tiers over all traffic, not segment by segment.
 
