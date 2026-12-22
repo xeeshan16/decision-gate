@@ -31,7 +31,7 @@ from decision_gate.worker import (
     build_worker,
     pass_lock,
 )
-from tests.conftest import EXAMPLES, POSTGRES_URL
+from tests.conftest import EXAMPLES
 from tests.test_refit import BASE, _insert, run, seed_fake
 
 runner = CliRunner()
@@ -223,15 +223,10 @@ def test_sqlite_needs_no_lock(sqlite_url: str) -> None:
 
 
 @pytest.mark.postgres
-@pytest.mark.skipif(not POSTGRES_URL, reason="needs DGATE_TEST_DATABASE_URL")
-def test_postgres_advisory_lock_lets_one_worker_run(
-    example_catalog: QuestionCatalog, routing: RoutingConfig
-) -> None:
-    assert POSTGRES_URL is not None
-
+def test_postgres_advisory_lock_lets_one_worker_run(postgres_url: str) -> None:
     async def scenario() -> tuple[bool, bool, bool]:
-        engine = make_engine(POSTGRES_URL)
-        other = make_engine(POSTGRES_URL)
+        engine = make_engine(postgres_url)
+        other = make_engine(postgres_url)
         try:
             lock = pass_lock(engine)
             assert isinstance(lock, AdvisoryLock)
