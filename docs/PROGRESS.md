@@ -1332,3 +1332,45 @@ both, in the runner's Chrome, and checks that the built image serves the page.
 
 **Next:** the remaining "What I'd do next" items are reviewer identity from an authenticating
 proxy, and segments in shadow comparisons.
+
+## Maintenance (2026-12-22): a faster suite, and a dropped keystroke on the reviewer page
+
+The 3.13 check job took 14 of its 25 minutes, 12 of them in pytest under coverage, so the
+next feature or two would have run into the limit.
+
+**What changed**
+
+- **Databases migrated once per process** (`tests/testdb.py`). Every database test used to
+  run all eight migrations, and on PostgreSQL a full downgrade to base first. Now SQLite is
+  migrated once into a template file that each test copies with the backup API, and
+  PostgreSQL once into the process's database, which is truncated between tests. A test
+  that leaves PostgreSQL off head is followed by a rebuild, and a lock timeout turns a leaked
+  connection into a failed test rather than a hang. The migrations keep their own tests.
+- **Parallel tests.** `pytest -n auto` in CI (new dev dependency: pytest-xdist). Each worker
+  creates its own PostgreSQL database next to the configured one, so rows and advisory
+  locks never cross workers. Coverage is still combined and gated at 95% on 3.13.
+- **A real bug the parallel run found.** After a claim, skip or answer, the reviewer page
+  refreshed the queue counts inside its one-action-at-a-time section, so until they loaded
+  Skip and Record were disabled and a shortcut was silently dropped. CI's first parallel run
+  failed on it: the keyboard test pressed `s` while the counts were still loading, and the
+  same first item stayed on screen. Actions now start the refresh and release the page at
+  once (a failed refresh waits for the next poll), and since refreshes can overlap, only the
+  newest answer is drawn. A new browser test holds the backlog requests to cover both
+  halves; it fails with either half reverted.
+
+**Measured**
+
+- Locally (2 cores, Python 3.13, SQLite + PostgreSQL 16), serial without coverage: fixture
+  setup went from 133 s to 64 s, the run from 8m53s to 8m04s. Most of the remaining time is
+  in the tests themselves (the simulator, drift and routing tests drive the real gate), so
+  the template databases alone were not enough.
+- Locally with `-n 2`, coverage, PostgreSQL and Chromium: 1,039 passed, 2 skipped, 99.97%
+  coverage in 6m54s (an earlier run without the browser took 8m40s on the same machine).
+- CI, on 4 workers: the 3.13 test step went from 12:19 to 4:05 and the job from 14:08 to
+  5:40. On 3.12 the test step went from 4:04 to 2:25.
+
+**Checks:** ruff, format, strict mypy and `uv build` are clean. CI on `36529d5` is green on
+3.12, 3.13 and the Compose end-to-end job.
+
+**Next:** the remaining "What I'd do next" items are reviewer identity from an authenticating
+proxy, and segments in shadow comparisons.
