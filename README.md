@@ -380,11 +380,20 @@ uv run pytest --cov
 ```
 
 Database tests run against SQLite by default. Point `DGATE_TEST_DATABASE_URL` at an empty
-PostgreSQL database to run the same tests against PostgreSQL as well (they reset its
-schema):
+PostgreSQL database to run the same tests against PostgreSQL as well (they drop and rebuild
+its schema):
 
 ```bash
 DGATE_TEST_DATABASE_URL=postgresql+asyncpg://dgate:dgate@localhost:5432/dgate_test uv run pytest
+```
+
+Each test process migrates once and then gives every test an empty copy: SQLite from a
+template file, PostgreSQL by truncating its tables. The suite runs in parallel with
+pytest-xdist; each worker creates and uses its own PostgreSQL database next to the
+configured one (`dgate_test_gw0`, `dgate_test_gw1`, ...), so the role needs `CREATEDB`:
+
+```bash
+uv run pytest -n auto --cov
 ```
 
 The reviewer page is tested in a real browser when `DGATE_TEST_BROWSER` names one: `chrome`
@@ -397,8 +406,8 @@ DGATE_TEST_BROWSER=chrome uv run pytest tests/test_review_page.py
 CI runs on every push:
 
 - **check** (Python 3.12 and 3.13, PostgreSQL 17 service): ruff, mypy (strict), the test
-  suite on SQLite and PostgreSQL with a 95% coverage floor (measured on 3.13) and the
-  reviewer page in Chrome, `uv build`,
+  suite in parallel on SQLite and PostgreSQL with a 95% coverage floor (measured on 3.13)
+  and the reviewer page in Chrome, `uv build`,
   CLI smoke tests, a short simulation against PostgreSQL, one with segments that checks
   nothing unlabeled is automated, and an API smoke test covering idempotent replay,
   outcomes over HTTP and JSON Lines, calibration metrics, refit, threshold selection,

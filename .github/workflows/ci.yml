@@ -62,10 +62,11 @@ jobs:
         run: uv run mypy
 
       - name: Test
-        # Every test runs on both versions. Coverage doubles the run time and would say
-        # the same twice, so only one of them measures it and enforces the floor.
+        # Every test runs on both versions, one process per core; each process gets its own
+        # PostgreSQL database (tests/testdb.py). Coverage doubles the run time and would say
+        # the same twice, so only one version measures it and enforces the floor.
         run: >-
-          uv run pytest
+          uv run pytest -n auto
           ${{ matrix.python == '3.13' && '--cov --cov-report=term --cov-fail-under=95' || '' }}
 
       - name: Build
