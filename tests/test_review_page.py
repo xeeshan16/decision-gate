@@ -389,6 +389,37 @@ def test_a_claim_can_be_kept_longer_without_losing_the_draft(page: Page, site: S
 
 
 @needs_browser
+def test_a_slow_backlog_does_not_hold_up_the_item(page: Page, site: Site) -> None:
+    # The queue counts are a side read. Once an item is on screen it can be worked, even
+    # while the counts are still loading: a skip pressed then used to be dropped.
+    site.add("verify", question="ticket.queue", answer="billing", input={"n": "first"})
+    site.add("verify", question="ticket.queue", answer="billing", input={"n": "second"})
+    open_as(page, site)
+    expect(page.locator("#backlog")).to_contain_text("ticket.queue@v1")
+    held: list[Route] = []
+    page.route("**/v1/reviews/backlog", held.append)
+    claim(page)
+    expect(page.locator("dl")).to_contain_text("first")
+    expect(page.locator("#skip")).to_be_enabled()
+    page.keyboard.press("s")
+    expect(page.locator("dl")).to_contain_text("second")
+    expect(page.locator("#record")).to_be_enabled()
+
+    # The counts catch up once the API answers; an older answer arriving after a newer one
+    # doesn't overwrite it.
+    assert len(held) >= 2  # one after each claim (and maybe a poll)
+    held[-1].continue_()
+    free_and_held = page.locator("#backlog td.n").nth(0), page.locator("#backlog td.n").nth(1)
+    expect(free_and_held[0]).to_have_text("1")  # the skipped item
+    expect(free_and_held[1]).to_have_text("1")  # this reviewer's
+    for stale in held[:-1]:
+        stale.fulfill(json={"queues": []})
+    page.unroute("**/v1/reviews/backlog")
+    page.wait_for_timeout(300)
+    expect(page.locator("#backlog")).to_contain_text("ticket.queue@v1")
+
+
+@needs_browser
 def test_an_unreachable_api_keeps_the_answer_on_screen(page: Page, site: Site) -> None:
     decision = site.add("human")
     open_as(page, site)

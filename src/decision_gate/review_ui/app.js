@@ -112,8 +112,13 @@ function say(text, tone = "", action = null) {
 
 // --- The queue panel --------------------------------------------------------------------
 
+// Responses can arrive out of order; only the newest request's answer is drawn.
+let backlogRequests = 0;
+
 async function refreshBacklog() {
+  const request = ++backlogRequests;
   const { queues } = await api("v1/reviews/backlog");
+  if (request !== backlogRequests) return;
   const rows = queues.map((q) =>
     el(
       "tr",
@@ -152,6 +157,12 @@ async function refreshBacklog() {
   );
   // A queue can hold items for questions that have left the catalog.
   for (const q of queues) addQuestion(q.question);
+}
+
+// After an action, the counts are a side read: they must not keep the item locked while
+// they load, or a skip or answer given meanwhile is dropped. A failure waits for the poll.
+function updateBacklog() {
+  refreshBacklog().catch(() => {});
 }
 
 function addQuestion(id) {
@@ -478,7 +489,7 @@ async function claimNext(before = "") {
       say(nothing, before ? "good" : "");
     }
   }
-  await refreshBacklog();
+  updateBacklog();
 }
 
 function next() {
@@ -522,7 +533,7 @@ async function lost(error) {
   if (error.status !== 409) throw error;
   await show(null);
   say(`This item is gone and your answer was not recorded: ${error.message}`, "bad");
-  await refreshBacklog();
+  updateBacklog();
 }
 
 function submit(event) {
@@ -548,7 +559,7 @@ function submit(event) {
     say(recorded, "good");
     await show(null);
     if ($("keep-going").checked) await claimNext(recorded);
-    else await refreshBacklog();
+    else updateBacklog();
   });
 }
 
