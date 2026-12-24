@@ -135,11 +135,17 @@ class Site:
 
 
 @pytest.fixture
-def site(example_catalog: QuestionCatalog, tmp_path: Path) -> Iterator[Site]:
+def site(
+    request: pytest.FixtureRequest, example_catalog: QuestionCatalog, tmp_path: Path
+) -> Iterator[Site]:
+    """A live server. Parametrize indirectly with a dict of extra settings."""
     database_url = f"sqlite+aiosqlite:///{tmp_path / 'dgate.db'}"
     elsewhere(migrate.upgrade, database_url)
+    extra: dict[str, Any] = getattr(request, "param", {})
     app = create_app(
-        Settings(database_url=database_url), catalog=example_catalog, backend=FakeBackend()
+        Settings(database_url=database_url, **extra),
+        catalog=example_catalog,
+        backend=FakeBackend(),
     )
     server = uvicorn.Server(uvicorn.Config(app, port=0, log_level="warning"))
     thread = threading.Thread(target=server.run, daemon=True)
@@ -167,8 +173,11 @@ def browser() -> Iterator[Browser]:
 
 
 @pytest.fixture
-def page(browser: Browser, site: Site) -> Iterator[Page]:
-    context = browser.new_context()
+def page(request: pytest.FixtureRequest, browser: Browser, site: Site) -> Iterator[Page]:
+    """A tab. A ``proxy_headers`` mark adds headers to every request, the way a proxy in
+    front of the API would."""
+    mark = request.node.get_closest_marker("proxy_headers")
+    context = browser.new_context(extra_http_headers=mark.args[0] if mark else None)
     context.set_default_timeout(10_000)
     tab = context.new_page()
     errors: list[str] = []
@@ -489,3 +498,51 @@ def test_it_fits_a_phone(page: Page, site: Site) -> None:
     assert item_box is not None
     assert queue_box is not None
     assert item_box["y"] < queue_box["y"]
+
+
+# --- Behind an authenticating proxy -------------------------------------------------------
+
+PROXIED = {"reviewer_header": "X-Auth-Request-Email"}
+
+
+@needs_browser
+@pytest.mark.parametrize("site", [PROXIED], indirect=True)
+@pytest.mark.proxy_headers({"X-Auth-Request-Email": "ann@example.com"})
+def test_behind_a_proxy_the_signed_in_person_reviews(page: Page, site: Site) -> None:
+    decision = site.add("verify", answer=True)
+    # A name typed here before the proxy was put in front must not be used.
+    page.add_init_script("localStorage.setItem('dgate.reviewer', 'someone-else')")
+    page.goto(f"{site.url}/review")
+    name = page.get_by_label("Reviewer")
+    expect(name).to_have_value("ann@example.com")
+    expect(name).to_be_disabled()
+    expect(page.locator("#signed-in")).to_be_visible()
+    expect(page.locator("#message")).to_be_hidden()
+
+    claim(page)
+    page.get_by_role("radio", name="Yes").check()
+    page.get_by_role("button", name="Record answer").click()
+    expect(page.locator("#message")).to_contain_text("Recorded Yes for refund.eligible.")
+    expect(name).to_be_disabled()
+
+    item = site.item(decision)
+    assert (item["resolved_by"], item["resolved_via"]) == ("ann@example.com", "proxy")
+
+
+@needs_browser
+@pytest.mark.parametrize("site", [PROXIED], indirect=True)
+def test_behind_a_proxy_without_a_sign_in_nothing_can_be_claimed(page: Page, site: Site) -> None:
+    decision = site.add("verify")
+    page.add_init_script("localStorage.setItem('dgate.reviewer', 'ann')")
+    page.goto(f"{site.url}/review")
+    message = page.locator("#message")
+    expect(message).to_contain_text("You aren't signed in, so nothing can be claimed")
+    expect(message).to_contain_text("sent no X-Auth-Request-Email header")
+    # The queue is still shown; only acting needs a sign-in.
+    expect(page.locator("#backlog")).to_contain_text("refund.eligible@v1")
+    expect(page.get_by_label("Reviewer")).to_be_disabled()
+    expect(page.get_by_label("Reviewer")).to_have_value("")
+    expect(page.locator("#next")).to_be_disabled()
+    page.keyboard.press("n")
+    page.wait_for_timeout(300)
+    assert site.item(decision)["state"] == "available"

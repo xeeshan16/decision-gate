@@ -1,4 +1,6 @@
 // The reviewer page. It is a plain client of /v1/reviews: claim, release, resolve.
+// Behind an authenticating proxy (DGATE_REVIEWER_HEADER) the API says who is signed in,
+// and the page uses that name instead of asking for one.
 //
 // Inputs and model answers are untrusted text. Everything on the page is built with
 // el() from text nodes; nothing here assigns HTML, and the page's policy forbids it.
@@ -17,6 +19,8 @@ const state = {
   busy: false,
   skipped: new Set(), // item ids released here; claims leave them out
   clockOffsetMs: 0, // server clock minus this browser's clock
+  signedIn: null, // the proxy's name for this person; null when the page asks for one
+  signedOut: false, // a proxy is required and this request didn't come through it signed in
 };
 
 // --- Helpers ---------------------------------------------------------------------------
@@ -173,7 +177,13 @@ function addQuestion(id) {
 
 // --- The item ---------------------------------------------------------------------------
 
-const reviewer = () => $("reviewer").value.trim();
+const reviewer = () => {
+  if (state.signedOut) return "";
+  return state.signedIn ?? $("reviewer").value.trim();
+};
+
+// The name field is fixed when the proxy supplies the name, and while a claim is held.
+const nameLocked = () => state.signedIn !== null || state.signedOut || state.item !== null;
 
 // On a human item the model's answer stays hidden: the person decides from scratch, and
 // the model is then measured against what they say.
@@ -324,7 +334,7 @@ function renderItem() {
   const { item, question } = state;
   document.body.classList.toggle("working", item !== null);
   // The claim belongs to this name until the item is done.
-  $("reviewer").disabled = item !== null;
+  $("reviewer").disabled = nameLocked();
   if (item === null) {
     $("item").replaceChildren();
     updateControls();
@@ -582,10 +592,38 @@ function onKey(event) {
   event.preventDefault();
 }
 
+// Who the API will record: the proxy's signed-in person, or a name typed here.
+async function identify() {
+  let identity;
+  try {
+    identity = await api("v1/reviews/identity");
+  } catch (error) {
+    if (!(error instanceof ApiError) || error.status !== 401) {
+      // Unknown yet: offer the name field. Behind a proxy the API checks a typed name
+      // against the signed-in one anyway.
+      $("reviewer").value = remember.get("reviewer") ?? "";
+      throw error;
+    }
+    state.signedOut = true;
+    $("reviewer").value = "";
+    $("reviewer").disabled = true;
+    say(`You aren't signed in, so nothing can be claimed: ${error.message}`, "bad");
+    return;
+  }
+  if (identity.mode === "proxy") {
+    state.signedIn = identity.reviewer;
+    $("reviewer").value = identity.reviewer;
+    $("reviewer").disabled = true;
+    $("signed-in").hidden = false;
+  } else {
+    $("reviewer").value = remember.get("reviewer") ?? "";
+    if (!reviewer()) say("Enter your name at the top to claim an item.");
+  }
+}
+
 async function start() {
-  $("reviewer").value = remember.get("reviewer") ?? "";
   $("keep-going").checked = remember.get("keep-going") !== "no";
-  if (!reviewer()) say("Enter your name at the top to claim an item.");
+  $("reviewer").disabled = true; // until it's known whether the name is typed here
   $("reviewer").addEventListener("input", updateControls);
   $("reviewer").addEventListener("change", () => {
     remember.set("reviewer", reviewer());
@@ -602,11 +640,13 @@ async function start() {
     if (!document.hidden) refreshBacklog().catch(() => {}); // the next poll tries again
   }, BACKLOG_POLL_MS);
   await exclusive(async () => {
+    await identify();
     const { questions } = await api("v1/questions");
     for (const question of questions) addQuestion(question.id);
     await refreshBacklog();
     await resume();
   });
+  if (!nameLocked()) $("reviewer").disabled = false;
 }
 
 start();

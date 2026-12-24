@@ -87,7 +87,10 @@ testpaths = ["tests"]
 addopts = "-ra --strict-markers"
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
-markers = ["postgres: integration test against PostgreSQL (needs DGATE_TEST_DATABASE_URL)"]
+markers = [
+    "postgres: integration test against PostgreSQL (needs DGATE_TEST_DATABASE_URL)",
+    "proxy_headers(headers): headers the reviewer page's browser adds to every request",
+]
 
 [tool.coverage.run]
 source = ["decision_gate"]
