@@ -21,6 +21,7 @@ statistics behind each step, see [STATISTICS.md](STATISTICS.md).
   - [Segments](#segments)
 - [Review queue](#review-queue)
   - [The reviewer page](#the-reviewer-page)
+  - [Reviewer identity](#reviewer-identity)
 - [Drift monitoring](#drift-monitoring)
 - [Shadow mode](#shadow-mode)
 - [Simulator](#simulator)
@@ -887,11 +888,103 @@ Inputs are untrusted text shown to a person, so the page builds everything from 
 and its content security policy allows no inline code, no HTML strings (trusted types), no
 other origins and no framing.
 
-**What it does not do.** The API has no authentication, and neither does the page: the
-reviewer's name is whatever was typed. Put both behind a proxy that authenticates people
-before anyone outside your team can reach them, or turn the page off with
+**What it does not do.** By default the API has no authentication, and neither does the
+page: the reviewer's name is whatever was typed. Put both behind a proxy that authenticates
+people, and let it name the reviewer (next section), or turn the page off with
 `DGATE_REVIEW_UI_ENABLED=false`. Hiding the model's answer is a default and not a control:
 it is in the API's response, and whether it was revealed is not recorded.
+
+### Reviewer identity
+
+Every resolution becomes a label, and `resolved_by` says who gave it. By default that is
+the name the client sent, which is a claim. Behind an authenticating proxy (oauth2-proxy, a
+cloud load balancer with sign-in, an identity-aware proxy) it can be evidence instead:
+
+```bash
+export DGATE_REVIEWER_HEADER=X-Auth-Request-Email      # the header your proxy sets
+export DGATE_REVIEWER_PROXY_SECRET=change-me-proxy-secret  # optional, see below
+```
+
+With `DGATE_REVIEWER_HEADER` set, claims, releases and resolutions take the reviewer from
+that header and are refused without it. `reviewer` in the body becomes optional: if it is
+sent, it must be the signed-in name, so a script written for the old mode fails with `403`
+instead of acting under a name nobody checked. Reading the queue (`GET /v1/reviews`,
+`/backlog`, `/stats`) stays as open as the rest of the API; only actions are attributed.
+The reviewer page asks `GET /v1/reviews/identity` who is signed in, shows that name in
+place of the name field, and says so when nobody is.
+
+A run against a local server with both settings (curl stands in for the proxy):
+
+```text
+$ curl -X POST localhost:8091/v1/reviews/claim -d '{"reviewer":"ann@example.com"}' \
+    -H 'X-Auth-Request-Email: ann@example.com'
+{"detail":"this request did not come through the authenticating proxy"} 401
+$ P='X-Dgate-Proxy-Secret: change-me-proxy-secret'
+$ curl -X POST localhost:8091/v1/reviews/claim -d '{}' -H "$P"
+{"detail":"sign in first: the authenticating proxy sent no X-Auth-Request-Email header"} 401
+$ curl localhost:8091/v1/reviews/identity -H "$P" -H 'X-Auth-Request-Email: ann@example.com'
+{"mode":"proxy","reviewer":"ann@example.com","header":"X-Auth-Request-Email"}
+$ curl -X POST localhost:8091/v1/reviews/claim -d '{}' -H "$P" -H 'X-Auth-Request-Email: ann@example.com'
+{"id":"83625ee8-4c8c-4b56-936f-5e6eaf38fb6e","state":"claimed","claimed_by":"ann@example.com"}
+$ curl -X POST localhost:8091/v1/reviews/$ITEM/resolve -d '{"reviewer":"bob@example.com","confirm":true}' \
+    -H "$P" -H 'X-Auth-Request-Email: ann@example.com'
+{"detail":"you are signed in as ann@example.com, so you can't act as bob@example.com"} 403
+$ curl -X POST localhost:8091/v1/reviews/$ITEM/resolve -d '{"confirm":true}' \
+    -H "$P" -H 'X-Auth-Request-Email: ann@example.com' | jq -c '.item | {state,resolved_by,resolved_via}'
+{"state":"resolved","resolved_by":"ann@example.com","resolved_via":"proxy"}
+$ curl -s localhost:8091/metrics | grep ^dgate_review_identity_rejected_total
+dgate_review_identity_rejected_total{reason="no_proxy_secret"} 1.0
+dgate_review_identity_rejected_total{reason="missing"} 1.0
+dgate_review_identity_rejected_total{reason="mismatch"} 1.0
+$ dgate reviews list --via proxy
+83625ee8-…  refund.eligible@v1  human  resolved by ann@example.com (via proxy)  due 2026-12-24 13:57Z  answer true (calibrated -) -> true [decided]
+```
+
+(The `content-type` headers are left out above; the item id is shortened in the last line.)
+
+**How each resolution was known.** Every resolved item records `resolved_via`: `proxy` (the
+proxy vouched for the person), `client` (the API client named them) or `cli` (`dgate
+reviews resolve`, run by someone with database access). Items resolved before this was
+recorded (migration 0009) have none. `GET /v1/reviews?resolved_via=client` and `dgate
+reviews list --via client` list the labels nobody verified, for example the ones given
+before the proxy went in.
+
+**The header is only evidence if only the proxy can set it.** Three things make it so:
+
+1. The proxy **replaces** the header on every request instead of passing a client's copy
+   through. A request that carries it twice (what a proxy that appends produces) is refused.
+2. Clients can't reach the API around the proxy. Where the network doesn't ensure that, set
+   `DGATE_REVIEWER_PROXY_SECRET` and have the proxy send it in `X-Dgate-Proxy-Secret`. A
+   request without the right value is refused before its identity header is read, and the
+   value is compared in constant time. It never appears in a response or in `/openapi.json`.
+3. Names are compared exactly as the proxy sends them, after trimming spaces, so configure it
+   to send one stable form (an email in lower case, say). A header value must be 1 to 200
+   printable characters.
+
+With oauth2-proxy in front of nginx, that is the usual `auth_request` setup plus a
+`proxy_set_header`, which replaces whatever the client sent. This is an example of the
+pattern; it is not part of CI:
+
+```nginx
+location / {
+    auth_request /oauth2/auth;
+    auth_request_set $email $upstream_http_x_auth_request_email;
+    proxy_set_header X-Auth-Request-Email $email;
+    proxy_set_header X-Dgate-Proxy-Secret "change-me-proxy-secret";
+    proxy_pass http://decision-gate:8080;
+}
+```
+
+`dgate_review_identity_rejected_total{reason}` counts refusals: `no_proxy_secret` (a request
+around the proxy), `missing`, `repeated` or `invalid` (the header), `mismatch` (a body naming
+someone else) and `unnamed` (client mode, no reviewer at all). A steady `no_proxy_secret`
+rate means something reaches the API directly.
+
+**Limits.** Only the review queue's actions are attributed; recording an outcome over
+`/v1/outcomes` or Kafka is not tied to a person. The CLI talks to the database, so whoever
+runs it is trusted and recorded as `cli`. The page can't tell an expired proxy session from
+a network failure if the proxy answers the page's requests with a redirect to its sign-in
+page; reloading the page signs in again.
 
 ## Drift monitoring
 
@@ -1259,6 +1352,7 @@ truth, segment) for use elsewhere.
 | `dgate_circuit_state`, `dgate_circuit_transitions_total` | `backend`, `to` | `0` closed, `1` half-open, `2` open; and every change |
 | `dgate_rate_limited_total` | `route` | Requests answered `429` |
 | `dgate_outcomes_recorded_total` | `source`, `created` | Outcomes over HTTP; `created="false"` for duplicates |
+| `dgate_review_identity_rejected_total` | `reason` | Review actions refused because the reviewer couldn't be established ([reviewer identity](#reviewer-identity)) |
 | `dgate_build_info` | `version` | |
 
 Labels stay low-cardinality: question ids come from the catalog and routes are templates,

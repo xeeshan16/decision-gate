@@ -183,6 +183,9 @@ traffic in **shadow mode** and be compared with the primary on the same labeled 
   backlog, SLA and agreement statistics.
 - A [reviewer page](docs/GUIDE.md#the-reviewer-page) at `/review` to work that queue in a
   browser. It hides the model's answer on `human` items until the reviewer asks for it.
+- [Reviewer identity](docs/GUIDE.md#reviewer-identity) from an authenticating proxy's
+  header (with an optional shared secret), and a record of how each label's reviewer was
+  known: `proxy`, `client` or `cli`.
 - Drift monitoring with automatic tightening or suspension and signed webhook alerts.
 - Shadow mode, live or replayed over stored decisions, with a promote / keep /
   insufficient verdict.
@@ -424,9 +427,9 @@ CI runs on every push:
 
 ## What I'd do next
 
-- **Reviewer identity.** A reviewer is whatever name the client sends, on the page and in
-  the API. Taking it from a header set by an authenticating proxy would make "resolved by"
-  evidence rather than a claim.
+- **Record reveals.** Whether a reviewer looked at the model's answer before deciding a
+  `human` item isn't stored, so labels given with the answer in view can't be told from
+  blind ones.
 - **Segments in shadow comparisons.** Shadow mode and routing-tail promotion still compare
   auto tiers over all traffic, not segment by segment.
 

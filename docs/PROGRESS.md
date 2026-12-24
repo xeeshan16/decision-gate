@@ -1374,3 +1374,47 @@ next feature or two would have run into the limit.
 
 **Next:** the remaining "What I'd do next" items are reviewer identity from an authenticating
 proxy, and segments in shadow comparisons.
+
+## Maintenance (2026-12-24): reviewer identity from an authenticating proxy
+
+"Reviewer identity" from "What I'd do next". Every resolution is a label that calibration
+learns from, and `resolved_by` was whatever name the client sent, on the page and in the API.
+
+**What changed**
+
+- **Proxy mode** (`DGATE_REVIEWER_HEADER`, new module `reviewer_identity.py`). Claims,
+  releases and resolutions take the reviewer from the header an authenticating proxy sets,
+  and are refused with `401` without it. `reviewer` in the body becomes optional; if sent it
+  must match the signed-in name (`403`). A header sent twice is refused, since that's what a
+  proxy that appends instead of replacing produces. Values must be 1 to 200 printable
+  characters after trimming. Reads stay open, like the rest of the API.
+- **Optional shared secret** (`DGATE_REVIEWER_PROXY_SECRET`): the proxy also sends
+  `X-Dgate-Proxy-Secret`, compared in constant time and checked before the identity header
+  is read, for deployments where the network doesn't keep clients away from the API.
+- **How each label's reviewer was known.** Migration 0009 adds `review_items.resolved_via`:
+  `proxy`, `client` or `cli` (`dgate reviews resolve`). Older items stay null. It is in every
+  review item, and `GET /v1/reviews?resolved_via=` and `dgate reviews list --via` filter on it.
+- **`GET /v1/reviews/identity`** says which mode the API is in and who is signed in. The
+  reviewer page uses it: behind a proxy it shows the signed-in name in place of the name
+  field (ignoring a name remembered from before), and when nobody is signed in it says so
+  and offers nothing to claim.
+- **`dgate_review_identity_rejected_total{reason}`** counts refusals (`no_proxy_secret`,
+  `missing`, `repeated`, `invalid`, `mismatch`, `unnamed`).
+- Compose passes both settings through (empty means off). GUIDE has a section with real
+  output and an nginx + oauth2-proxy example (not exercised in CI); REFERENCE and README are
+  updated, and the item is replaced in "What I'd do next" by recording reveals.
+
+**Real run** (local server, SQLite, both settings, curl standing in for the proxy): a request
+without the secret got `401`, one with the secret but no header `401`, `/identity` named ann,
+her claim and resolution were recorded as `ann@example.com` via `proxy`, naming bob in the
+body got `403`, and the metric counted one refusal of each kind. The output is in the guide.
+
+**Checks:** `tests/test_reviewer_identity.py` (16 tests, 45 cases; those that touch the database run on
+SQLite and PostgreSQL)
+covers both modes, every refusal and its metric, the secret (missing, empty, wrong, case,
+repeated), reads staying open, filtering by `resolved_via` over the API and CLI, and old
+rows. Two new browser tests run the page behind a simulated proxy (signed in, and signed
+out); both fail against the previous `app.js`.
+
+**Next:** the remaining "What I'd do next" items are recording reveals, and segments in
+shadow comparisons.
