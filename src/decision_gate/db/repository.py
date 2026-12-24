@@ -1070,6 +1070,7 @@ class ReviewRepository:
         tier: str | None = None,
         claimed_by: str | None = None,
         overdue: bool | None = None,
+        resolved_via: str | None = None,
         limit: int = 100,
     ) -> list[tuple[ReviewItemRecord, DecisionRecord]]:
         """Items with their decisions, earliest deadline first.
@@ -1098,6 +1099,8 @@ class ReviewRepository:
             query = query.where(ReviewItemRecord.tier == tier)
         if claimed_by is not None:
             query = query.where(ReviewItemRecord.claimed_by == claimed_by)
+        if resolved_via is not None:
+            query = query.where(ReviewItemRecord.resolved_via == resolved_via)
         if overdue is not None:
             late = or_(
                 and_(ReviewItemRecord.status.in_(UNRESOLVED), ReviewItemRecord.due_at < now),
@@ -1238,6 +1241,7 @@ class ReviewRepository:
         outcome: OutcomeRecord,
         verdict: str,
         note: str | None = None,
+        via: str = "client",
     ) -> tuple[ReviewItemRecord, OutcomeRecord, bool]:
         """Resolve an item and record its outcome in one transaction.
 
@@ -1274,6 +1278,7 @@ class ReviewRepository:
             item.verdict = verdict
             item.agreed = outcome.correct
             item.note = note
+            item.resolved_via = via
             if item.claimed_by != reviewer:
                 # Resolved without a claim (or after someone's lease ran out): record who
                 # actually did the work.

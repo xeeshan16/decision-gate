@@ -888,7 +888,11 @@ def create_app(
         alerter=alerter if alerter is not None else settings.drift_alerter(),
         clock=clock,
     )
-    app.include_router(reviews_router(review_service))
+    app.include_router(
+        reviews_router(
+            review_service, settings.reviewer_identity(telemetry.record_identity_rejected)
+        )
+    )
     if settings.review_ui_enabled:
         app.include_router(review_ui_router())
     app.include_router(gating_router(catalog, analyzer))

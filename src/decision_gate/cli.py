@@ -1891,6 +1891,8 @@ def _item_line(item: Any, decision: Any, now: datetime) -> str:
     due = as_utc(item.due_at)
     late = " OVERDUE" if is_overdue(item, now) else ""
     who = f" by {item.resolved_by or item.claimed_by}" if state in ("claimed", "resolved") else ""
+    if state == "resolved" and item.resolved_via is not None:
+        who += f" (via {item.resolved_via})"
     calibrated = (
         "-" if decision.calibrated_confidence is None else f"{decision.calibrated_confidence:.3f}"
     )
@@ -1935,18 +1937,30 @@ def reviews_list(
     overdue: Annotated[
         bool | None, typer.Option("--overdue/--on-time", help="Only late (or on-time) items.")
     ] = None,
+    via: Annotated[
+        str | None,
+        typer.Option(
+            "--via", help="Only items resolved this way: proxy (verified), client or cli."
+        ),
+    ] = None,
     limit: Annotated[int, typer.Option(min=1, max=10_000)] = 50,
     url: DatabaseURL = None,
 ) -> None:
     """Review items, earliest deadline first."""
-    from decision_gate.reviews import REVIEW_STATES, REVIEW_TIERS
+    from decision_gate.reviews import RESOLVED_VIA, REVIEW_STATES, REVIEW_TIERS
 
     _check_choice(state, REVIEW_STATES, "--state")
     _check_choice(tier, REVIEW_TIERS, "--tier")
+    _check_choice(via, RESOLVED_VIA, "--via")
 
     async def work(service: Any) -> tuple[list[Any], datetime]:
         found = await service.find(
-            state=state, question_id=question, tier=tier, overdue=overdue, limit=limit
+            state=state,
+            question_id=question,
+            tier=tier,
+            overdue=overdue,
+            resolved_via=via,
+            limit=limit,
         )
         return found, service.now()
 
@@ -2040,7 +2054,9 @@ def reviews_resolve(
     catalog = _catalog_for_ingest(questions)
 
     async def work(service: Any) -> Any:
-        return await service.resolve(item_id, reviewer, outcome=value, confirm=confirm, note=note)
+        return await service.resolve(
+            item_id, reviewer, outcome=value, confirm=confirm, note=note, via="cli"
+        )
 
     resolved, _decision, recorded, created = _run_review(url, work, catalog)
     typer.echo(

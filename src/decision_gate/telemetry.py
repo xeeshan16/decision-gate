@@ -124,6 +124,14 @@ class Telemetry:
             registry=r,
         )
 
+        self.review_identity_rejected = Counter(
+            "dgate_review_identity_rejected",
+            "Review actions refused because who is acting could not be established, by "
+            "reason: no_proxy_secret, missing, repeated, invalid, mismatch or unnamed.",
+            ["reason"],
+            registry=r,
+        )
+
     # Recording helpers, so callers do not depend on label names.
 
     def record_backend_call(self, backend: str, result: BackendResult, seconds: float) -> None:
@@ -136,6 +144,9 @@ class Telemetry:
 
     def record_outcome(self, source: str, *, created: bool) -> None:
         self.outcomes.labels(source, "true" if created else "false").inc()
+
+    def record_identity_rejected(self, reason: str) -> None:
+        self.review_identity_rejected.labels(reason).inc()
 
     def circuit_listener(self, backend: str) -> Callable[[CircuitState, CircuitState], None]:
         """A breaker ``on_state_change`` callback that keeps the gauge and counter current."""

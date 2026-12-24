@@ -38,6 +38,11 @@ REVIEW_TIERS: tuple[ReviewTier, ...] = ("verify", "human")
 ReviewState = Literal["available", "claimed", "resolved", "superseded"]
 REVIEW_STATES: tuple[ReviewState, ...] = ("available", "claimed", "resolved", "superseded")
 Verdict = Literal["confirmed", "corrected", "decided"]
+ResolvedVia = Literal["proxy", "client", "cli"]
+"""How a resolution's reviewer was established: ``proxy`` (an authenticating proxy vouched
+for the person), ``client`` (the name the API client sent) or ``cli`` (``dgate`` run
+against the database)."""
+RESOLVED_VIA: tuple[ResolvedVia, ...] = ("proxy", "client", "cli")
 
 REVIEW_SOURCE = "review"
 """The ``source`` of outcomes that come from resolved review items."""
@@ -182,9 +187,11 @@ class ReviewService:
         outcome: Answer | None = None,
         confirm: bool = False,
         note: str | None = None,
+        via: ResolvedVia = "client",
     ) -> tuple[ReviewItemRecord, DecisionRecord, OutcomeRecord, bool]:
         """Resolve an item with an answer (or ``confirm`` the backend's) and record it as
-        the decision's outcome. Returns ``(item, decision, outcome, created)``."""
+        the decision's outcome. ``via`` says how ``reviewer`` was established. Returns
+        ``(item, decision, outcome, created)``."""
         if confirm == (outcome is not None):
             raise InvalidResolutionError("give exactly one of 'outcome' or 'confirm'")
         found = await self._repository.get(item_id)
@@ -221,6 +228,7 @@ class ReviewService:
             outcome=record,
             verdict=verdict,
             note=note[:MAX_NOTE_LENGTH] if note else None,
+            via=via,
         )
         return stored, decision, stored_outcome, created
 
@@ -350,6 +358,7 @@ def summarize(rows: Iterable[ReviewStatRow], now: datetime) -> list[QueueStats]:
 
 
 __all__ = [
+    "RESOLVED_VIA",
     "REVIEW_SOURCE",
     "REVIEW_STATES",
     "REVIEW_TIERS",

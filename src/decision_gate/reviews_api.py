@@ -7,16 +7,18 @@ from collections.abc import Awaitable
 from datetime import datetime
 from typing import Annotated, Any, TypeVar
 
-from fastapi import APIRouter, HTTPException, Query, Response, status
+from fastapi import APIRouter, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from decision_gate.db.models import DecisionRecord, ReviewItemRecord
 from decision_gate.db.repository import ReviewConflictError, ReviewNotFoundError
 from decision_gate.questions import Answer
+from decision_gate.reviewer_identity import IdentityMode, ReviewerIdentity
 from decision_gate.reviews import (
     MAX_NOTE_LENGTH,
     InvalidResolutionError,
     QueueStats,
+    ResolvedVia,
     ReviewService,
     ReviewState,
     ReviewTier,
@@ -27,7 +29,14 @@ from decision_gate.reviews import (
 )
 
 Reviewer = Annotated[
-    str, Field(min_length=1, max_length=200, pattern=r"\S", description="Who is acting.")
+    str | None,
+    Field(
+        min_length=1,
+        max_length=200,
+        pattern=r"\S",
+        description="Who is acting. Required unless an authenticating proxy names the "
+        "reviewer (DGATE_REVIEWER_HEADER); then optional, and it must match.",
+    ),
 ]
 LeaseMinutes = Annotated[
     float | None,
@@ -87,6 +96,11 @@ class ReviewItemOut(BaseModel):
         description="verify items: confirmed or corrected. human items: decided."
     )
     agreed: bool | None = Field(description="Whether the backend's answer was correct.")
+    resolved_via: ResolvedVia | None = Field(
+        description="How resolved_by was established: proxy (an authenticating proxy vouched "
+        "for the person), client (the name the API client sent) or cli. Null when unresolved "
+        "or resolved before this was recorded."
+    )
     note: str | None
     decision: ReviewDecisionOut
 
@@ -113,6 +127,7 @@ class ReviewItemOut(BaseModel):
             resolution=item.resolution,
             verdict=item.verdict,
             agreed=item.agreed,
+            resolved_via=item.resolved_via,
             note=item.note,
             decision=ReviewDecisionOut(
                 id=decision.id,
@@ -133,7 +148,7 @@ class ReviewItemOut(BaseModel):
 class ClaimNextIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    reviewer: Reviewer
+    reviewer: Reviewer = None
     question: str | None = Field(default=None, description="Only items for this question.")
     tier: ReviewTier | None = Field(default=None, description="Only verify or human items.")
     lease_minutes: LeaseMinutes = None
@@ -147,20 +162,20 @@ class ClaimNextIn(BaseModel):
 class ClaimIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    reviewer: Reviewer
+    reviewer: Reviewer = None
     lease_minutes: LeaseMinutes = None
 
 
 class ReleaseIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    reviewer: Reviewer
+    reviewer: Reviewer = None
 
 
 class ResolveIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    reviewer: Reviewer
+    reviewer: Reviewer = None
     outcome: Answer | None = Field(
         default=None, description="The correct answer, in the question's answer type."
     )
@@ -174,6 +189,14 @@ class ResolveIn(BaseModel):
         if self.confirm == (self.outcome is not None):
             raise ValueError("give exactly one of 'outcome' or 'confirm: true'")
         return self
+
+
+class IdentityOut(BaseModel):
+    mode: IdentityMode = Field(
+        description="proxy: an authenticating proxy names the reviewer. client: the client does."
+    )
+    reviewer: str | None = Field(description="Who the proxy signed in; null in client mode.")
+    header: str | None = Field(description="The header the proxy names the reviewer in.")
 
 
 class ResolveOut(BaseModel):
@@ -239,8 +262,15 @@ ERRORS: dict[int | str, dict[str, Any]] = {
 }
 
 
-def reviews_router(reviews: ReviewService) -> APIRouter:
+IDENTITY_ERRORS: dict[int | str, dict[str, Any]] = {
+    401: {"description": "Proxy mode: the request did not come through the proxy signed in."},
+    403: {"description": "Proxy mode: 'reviewer' names someone other than the signed-in person."},
+}
+
+
+def reviews_router(reviews: ReviewService, identity: ReviewerIdentity | None = None) -> APIRouter:
     api = APIRouter(prefix="/v1/reviews", tags=["reviews"])
+    identity = identity or ReviewerIdentity()
 
     async def guarded(action: Awaitable[T]) -> T:
         try:
@@ -262,6 +292,12 @@ def reviews_router(reviews: ReviewService) -> APIRouter:
         tier: ReviewTier | None = None,
         claimed_by: str | None = None,
         overdue: bool | None = None,
+        resolved_via: Annotated[
+            ResolvedVia | None,
+            Query(
+                description="Only items resolved this way, e.g. client to audit unverified ones."
+            ),
+        ] = None,
         limit: Annotated[int, Query(ge=1, le=1000)] = 100,
     ) -> dict[str, list[ReviewItemOut]]:
         """Review items, earliest deadline first."""
@@ -271,6 +307,7 @@ def reviews_router(reviews: ReviewService) -> APIRouter:
             tier=tier,
             claimed_by=claimed_by,
             overdue=overdue,
+            resolved_via=resolved_via,
             limit=limit,
         )
         now = reviews.now()
@@ -320,15 +357,24 @@ def reviews_router(reviews: ReviewService) -> APIRouter:
             ]
         }
 
+    @api.get("/identity", responses={401: IDENTITY_ERRORS[401]})
+    async def review_identity(http: Request) -> IdentityOut:
+        """Who this request acts as. In proxy mode, a request that didn't come through the
+        proxy signed in gets the 401 a claim would."""
+        return IdentityOut(
+            mode=identity.mode, reviewer=identity.signed_in(http), header=identity.header
+        )
+
     @api.post(
         "/claim",
         response_model=ReviewItemOut,
-        responses={204: {"description": "Nothing is waiting."}},
+        responses={204: {"description": "Nothing is waiting."}, **IDENTITY_ERRORS},
     )
-    async def claim_next(request: ClaimNextIn) -> Any:
+    async def claim_next(request: ClaimNextIn, http: Request) -> Any:
         """Claim the available item with the earliest deadline."""
+        reviewer, _ = identity.reviewer(http, request.reviewer)
         found = await reviews.claim_next(
-            request.reviewer,
+            reviewer,
             question_id=request.question,
             tier=request.tier,
             lease_minutes=request.lease_minutes,
@@ -347,38 +393,43 @@ def reviews_router(reviews: ReviewService) -> APIRouter:
     async def get_review(item_id: uuid.UUID) -> ReviewItemOut:
         return out(await guarded(reviews.get(item_id)))
 
-    @api.post("/{item_id}/claim", responses=ERRORS)
-    async def claim(item_id: uuid.UUID, request: ClaimIn) -> ReviewItemOut:
+    @api.post("/{item_id}/claim", responses={**ERRORS, **IDENTITY_ERRORS})
+    async def claim(item_id: uuid.UUID, request: ClaimIn, http: Request) -> ReviewItemOut:
         """Claim this item, or renew your own claim on it."""
+        reviewer, _ = identity.reviewer(http, request.reviewer)
         return out(
-            await guarded(
-                reviews.claim(item_id, request.reviewer, lease_minutes=request.lease_minutes)
-            )
+            await guarded(reviews.claim(item_id, reviewer, lease_minutes=request.lease_minutes))
         )
 
-    @api.post("/{item_id}/release", responses=ERRORS)
-    async def release(item_id: uuid.UUID, request: ReleaseIn) -> ReviewItemOut:
+    @api.post("/{item_id}/release", responses={**ERRORS, **IDENTITY_ERRORS})
+    async def release(item_id: uuid.UUID, request: ReleaseIn, http: Request) -> ReviewItemOut:
         """Give the item back to the queue without resolving it."""
-        return out(await guarded(reviews.release(item_id, request.reviewer)))
+        reviewer, _ = identity.reviewer(http, request.reviewer)
+        return out(await guarded(reviews.release(item_id, reviewer)))
 
     @api.post(
         "/{item_id}/resolve",
         status_code=status.HTTP_201_CREATED,
         responses={
             **ERRORS,
+            **IDENTITY_ERRORS,
             200: {"description": "The same resolution was already recorded."},
             422: {"description": "Not a valid answer to the decision's question."},
         },
     )
-    async def resolve(item_id: uuid.UUID, request: ResolveIn, response: Response) -> ResolveOut:
+    async def resolve(
+        item_id: uuid.UUID, request: ResolveIn, response: Response, http: Request
+    ) -> ResolveOut:
         """Resolve the item and record the answer as the decision's outcome."""
+        reviewer, via = identity.reviewer(http, request.reviewer)
         item, decision, outcome, created = await guarded(
             reviews.resolve(
                 item_id,
-                request.reviewer,
+                reviewer,
                 outcome=request.outcome,
                 confirm=request.confirm,
                 note=request.note,
+                via=via,
             )
         )
         if not created:
@@ -390,4 +441,11 @@ def reviews_router(reviews: ReviewService) -> APIRouter:
     return api
 
 
-__all__ = ["ClaimIn", "ClaimNextIn", "ResolveIn", "ReviewItemOut", "reviews_router"]
+__all__ = [
+    "ClaimIn",
+    "ClaimNextIn",
+    "IdentityOut",
+    "ResolveIn",
+    "ReviewItemOut",
+    "reviews_router",
+]

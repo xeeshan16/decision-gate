@@ -246,6 +246,10 @@ class ReviewItemRecord(Base):
     agreed: Mapped[bool | None] = mapped_column(Boolean)
     """Whether the backend's answer was correct by the reviewer's outcome."""
     note: Mapped[str | None] = mapped_column(String(1000))
+    resolved_via: Mapped[str | None] = mapped_column(String(16))
+    """How ``resolved_by`` was established: ``proxy`` (an authenticating proxy vouched for
+    the person), ``client`` (the name the API client sent) or ``cli``. Null for items
+    resolved before this was recorded."""
 
     __table_args__ = (
         # Claiming the next item scans unresolved items by deadline.

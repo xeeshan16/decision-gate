@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
 
@@ -9,6 +10,7 @@ from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from decision_gate.alerts import WebhookAlerter
+from decision_gate.reviewer_identity import RejectReason, ReviewerIdentity
 from decision_gate.reviews import ReviewSla
 
 DEFAULT_DATABASE_URL = "postgresql+asyncpg://dgate:dgate@localhost:5432/dgate"
@@ -45,6 +47,20 @@ class Settings(BaseSettings):
         description="How long a claim lasts before the item returns to the queue.",
     )
     review_ui_enabled: bool = Field(default=True, description="Serve the reviewer page, /review.")
+    reviewer_header: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=100,
+        pattern=r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$",
+        description="Header in which an authenticating proxy names the signed-in reviewer, "
+        "e.g. 'X-Auth-Request-Email'. Set: review actions take the reviewer from it and are "
+        "refused without it. Unset: the client names the reviewer.",
+    )
+    reviewer_proxy_secret: SecretStr | None = Field(
+        default=None,
+        description="Value the proxy must also send in X-Dgate-Proxy-Secret, for when the "
+        "network alone doesn't keep clients from reaching the API directly.",
+    )
     drift_webhook_url: str | None = Field(
         default=None, description="Where drift alerts are POSTed. Unset: alerts are not sent."
     )
@@ -162,7 +178,13 @@ class Settings(BaseSettings):
     log_level: Literal["debug", "info", "warning", "error"] = "info"
 
     @field_validator(
-        "shadow_backend", "shadow_name", "rate_limit_key_header", "rate_limit_per_s", mode="before"
+        "shadow_backend",
+        "shadow_name",
+        "rate_limit_key_header",
+        "rate_limit_per_s",
+        "reviewer_header",
+        "reviewer_proxy_secret",
+        mode="before",
     )
     @classmethod
     def _blank_is_none(cls, value: object) -> object:
@@ -175,6 +197,8 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _check_backend_settings(self) -> Settings:
+        if self.reviewer_proxy_secret is not None and self.reviewer_header is None:
+            raise ValueError("DGATE_REVIEWER_PROXY_SECRET needs DGATE_REVIEWER_HEADER")
         if self.backend == "http" and not self.http_url:
             raise ValueError("DGATE_HTTP_URL is required when DGATE_BACKEND=http")
         if self.backend == "llm_json" and not (self.llm_base_url and self.llm_model):
@@ -211,6 +235,17 @@ class Settings(BaseSettings):
             else None,
             timeout_s=self.drift_webhook_timeout_s,
             attempts=self.drift_webhook_attempts,
+        )
+
+    def reviewer_identity(
+        self, on_reject: Callable[[RejectReason], None] | None = None
+    ) -> ReviewerIdentity:
+        return ReviewerIdentity(
+            header=self.reviewer_header,
+            secret=self.reviewer_proxy_secret.get_secret_value()
+            if self.reviewer_proxy_secret
+            else None,
+            on_reject=on_reject,
         )
 
     @property
