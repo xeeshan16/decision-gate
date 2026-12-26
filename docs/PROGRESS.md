@@ -1418,3 +1418,61 @@ out); both fail against the previous `app.js`.
 
 **Next:** the remaining "What I'd do next" items are recording reveals, and segments in
 shadow comparisons.
+
+## Maintenance (2026-12-26): blind and assisted labels
+
+"Record reveals" from "What I'd do next". `human` items are decided from scratch and become
+calibration labels. The page hid the model's answer, but only on the client: the answer was
+in every API response, and nothing recorded whether a reviewer pressed "Show it". So labels
+given with the answer in view, which tend to agree with it, couldn't be told from blind ones.
+
+**What changed**
+
+- **`POST /v1/reviews/{id}/reveal`.** The reviewer holding a `human` item under a live claim
+  asks to see the model's answer. Migration 0010 records who (`revealed_to`, shown as
+  `revealed_by`) and when (`revealed_at`), once per reviewer. Anyone else, a lapsed claim and
+  an item that left the queue get `409`; a `verify` item gets `422`. New metric:
+  `dgate_review_reveals_total{question,withheld}`.
+- **`answer_exposure` on every resolution:** `revealed` (the resolver revealed it, even if
+  they released the item and came back), `withheld` (the API never sent it to them) or
+  `sent` (it was in the responses and nobody asked; `verify` items always). Older rows stay
+  null. `GET /v1/reviews?answer_exposure=`, `dgate reviews list --exposure`, and a
+  `by_exposure` split of agreement (with Wilson intervals) in `/v1/reviews/stats` and
+  `dgate reviews stats`.
+- **`DGATE_REVIEW_WITHHOLD_ANSWERS`** (off by default, so the API contract doesn't change
+  for existing clients). `human` items queued while it is on (`answer_withheld`, recorded
+  per item) leave the answer, confidences, probabilities and routing reason out of every
+  queue response until resolved or superseded, except to a reviewer who revealed them, on
+  their own claim, renewal, release or reveal. The answer set stays, in a fixed order, and
+  a set of one is dropped, because the stored order and a single member both name the pick.
+- **Reviewer page:** "Show it" goes through the API, and says it is recorded. After a reload
+  the page renews its claim, so the item comes back as its holder sees it (the list shows it
+  withheld). The message after recording takes the model's answer from the resolved item.
+- **CLI:** `dgate reviews reveal`, and `list`/`claim` print "answer withheld" for those items.
+- Docs: a GUIDE section with real output, REFERENCE rows, Compose pass-through, README.
+
+**Real run** (local server, SQLite, withholding on, six `refund.eligible` decisions, no
+routing file): the claim carried no answer, confidence or routing reason; bob's reveal of
+ann's item got `409`; ann's reveal returned the answer while a plain `GET` still said
+`withheld: true`; her resolution was recorded as `revealed`. I resolved the other five by
+hand (two revealed, three blind, answers chosen to show the report, so the 100% vs 33.3%
+split in the guide is a demonstration, not a measurement). The metric counted 3 reveals.
+
+**Checks:** `tests/test_review_reveals.py` (20 tests, 36 cases; those that touch the database run on SQLite and PostgreSQL 16)
+covers withholding on every queue endpoint, who sees a revealed answer, the reveal's
+conflicts, exposure for every path (blind, revealed, revealed then passed on, verify, no
+withholding), the setting applying per item when switched on and off, the answer set
+ordering, proxy mode, stats, the metric and the CLI. Four new browser tests (withheld then
+revealed, blind, reload after a reveal, revealing an item that was superseded meanwhile),
+and two existing ones now check exposure; all five fail against the previous `app.js`.
+Locally (SQLite + PG 16 + Chromium, 4 workers): 1,126 passed, 2 skipped, 99.92% coverage.
+ruff, format and strict mypy are clean.
+
+**Limits:** withholding covers the review endpoints only; `GET /v1/decisions/{id}` still has
+the answer, so reviewers should reach the API through the page or a proxy that limits them
+to it. Without the authenticating proxy, `withheld` is only as good as the names clients
+send. Refits don't yet treat assisted labels differently; that is the new "What I'd do
+next" item.
+
+**Next:** the "What I'd do next" items are treating assisted labels differently in fits,
+and segments in shadow comparisons.

@@ -864,8 +864,10 @@ the next item, `1`-`9` pick an answer, `Enter` records it and `s` skips.
 Some of what it does is there to protect the labels, because calibration is fitted on them:
 
 - **The model's answer is hidden on `human` items.** These are decided from scratch, and a
-  person who has seen an answer tends to agree with it. "Show it" reveals the answer, its
-  probability and the routing reason; after recording, the page says what the model had said.
+  person who has seen an answer tends to agree with it. "Show it" asks the API for the
+  answer, its probability and the routing reason, and the API records that this reviewer saw
+  it ([blind and assisted labels](#blind-and-assisted-labels)); after recording, the page says
+  what the model had said.
   `verify` items show the answer from the start, since confirming it is the task.
 - **The answer set is offered first, without giving the answer away.** Answers in the
   conformal set are highlighted, in the catalog's order: the stored set is sorted by
@@ -891,8 +893,99 @@ other origins and no framing.
 **What it does not do.** By default the API has no authentication, and neither does the
 page: the reviewer's name is whatever was typed. Put both behind a proxy that authenticates
 people, and let it name the reviewer (next section), or turn the page off with
-`DGATE_REVIEW_UI_ENABLED=false`. Hiding the model's answer is a default and not a control:
-it is in the API's response, and whether it was revealed is not recorded.
+`DGATE_REVIEW_UI_ENABLED=false`. By default hiding the model's answer is up to the page:
+the answer is in the API's responses. `DGATE_REVIEW_WITHHOLD_ANSWERS=true` makes the API
+withhold it (next section).
+
+### Blind and assisted labels
+
+A `human` label is meant to be a person's own answer, and it is what the next calibrator
+refit learns from. A reviewer who has seen the model's answer is anchored on it, so their
+labels agree with the model more often than blind ones would, and the agreement rate (and
+the calibrator) look better than they are. So every resolution records what its reviewer
+could have seen, in `answer_exposure`:
+
+- `revealed`: they asked to see the model's answer (`POST /v1/reviews/{id}/reveal`, which is
+  what "Show it" does) before resolving;
+- `withheld`: the API never sent it to them;
+- `sent`: it was in the API's responses and nobody asked, so whether it was on screen was
+  up to the client. The page hides it, so for labels given on the page `sent` means blind,
+  on the page's word. `verify` items are always `sent`: confirming the answer is the task.
+
+Items resolved before this was recorded (migration 0010) have none.
+
+**Withholding the answer.** With `DGATE_REVIEW_WITHHOLD_ANSWERS=true`, `human` items queued
+from then on leave the model's answer out of every queue response (listing, getting,
+claiming, renewing, releasing) until they leave the queue: `answer`, `confidence`,
+`calibrated_confidence`, `probabilities` and `routing_reason` (which quotes the confidence)
+are null, and `decision.withheld` is true. The conformal set stays, because it is what helps
+a reviewer, but in a fixed order (the stored order is by probability, so its first member is
+the pick), and a set of one is left out. Only the reviewer who holds the item under a live
+claim can reveal it, and from then on their own claims show it; everyone else, and plain
+reads, still get it withheld. A resolved or superseded item shows everything.
+
+The setting is recorded per item when it is queued (`answer_withheld`), so turning it on
+doesn't claim items whose answer was already in responses were blind, and turning it off
+doesn't send what was withheld.
+
+A real run against a local server with `DGATE_REVIEW_WITHHOLD_ANSWERS=true` and the
+example catalog, no routing file (so every decision goes to a person) and six
+`refund.eligible` decisions:
+
+```text
+$ curl -X POST localhost:8093/v1/reviews/claim -d '{"reviewer":"ann"}' | jq -c ...
+{"answer_withheld":true,"decision":{"withheld":true,"answer":null,"confidence":null,"routing_reason":null,"input":{"order_id":"o-1","days_since_delivery":7}}}
+$ curl -X POST localhost:8093/v1/reviews/$ITEM/reveal -d '{"reviewer":"bob"}'
+{"detail":"review item 284722b7-5eec-48c4-a71b-66e2054abd16 is claimed by ann until 2026-12-26T10:33:37.633600+00:00"}
+$ curl -X POST localhost:8093/v1/reviews/$ITEM/reveal -d '{"reviewer":"ann"}' | jq -c ...
+{"revealed_by":["ann"],"decision":{"withheld":false,"answer":true,"confidence":0.8090782566647761}}
+$ curl localhost:8093/v1/reviews/$ITEM | jq -c .decision.withheld
+true
+$ curl -X POST localhost:8093/v1/reviews/$ITEM/resolve -d '{"reviewer":"ann","outcome":true}' | jq -c '.item | {resolution, agreed, answer_exposure}'
+{"resolution":true,"agreed":true,"answer_exposure":"revealed"}
+```
+
+(The `content-type` headers are left out.) I then resolved the other five as bob: two after
+revealing them and three blind. **The answers were chosen by hand** to show the report, so
+the split below demonstrates the output, not a measurement of anchoring:
+
+```text
+$ dgate reviews stats
+SLA: verify 60m, human 4.0h, claims last 15m
+queue                                 avail  claim  late  oldest   done  on-time  median    p90  agree
+refund.eligible@v1 human                  0      0     0       -      6   100.0%      0m     0m  66.7%
+agreement by exposure to the model's answer (resolved items):
+  refund.eligible@v1 human: revealed 3 (100.0%, 95% 43.9%-100.0%), withheld 3 (33.3%, 95% 6.1%-79.2%)
+$ curl -s localhost:8093/metrics | grep ^dgate_review_reveals_total
+dgate_review_reveals_total{question="refund.eligible",withheld="true"} 3.0
+```
+
+`GET /v1/reviews/stats` has the same split in each queue's `by_exposure`, and
+`GET /v1/reviews?answer_exposure=revealed` and `dgate reviews list --exposure revealed` list
+the assisted labels. On real traffic, a revealed agreement rate well above the withheld one
+(with intervals that don't overlap) is the anchoring the hidden answer is meant to prevent,
+and a reason to leave those labels out of a fit by hand.
+
+The CLI withholds the same way, and `dgate reviews reveal` is its "Show it":
+
+```text
+$ dgate reviews claim --reviewer cli-carol
+c5f71e65-0723-4b48-a8bc-1d74c1baa31b  ticket.queue@v1              human  claimed by cli-carol  due 2026-12-26 14:18Z  answer withheld (dgate reviews reveal)
+  input: {"subject": "Parcel lost"}
+$ dgate reviews reveal c5f71e65-0723-4b48-a8bc-1d74c1baa31b --reviewer cli-carol
+c5f71e65-0723-4b48-a8bc-1d74c1baa31b  ticket.queue@v1              human  claimed by cli-carol  due 2026-12-26 14:18Z  answer "account" (calibrated -)
+  routing reason: no routing policy covers ticket.queue
+```
+
+**Limits.** Withholding covers the review queue's endpoints. `GET /v1/decisions/{id}` and
+the decide response still carry the answer, since the systems that ask for decisions need
+it, so reviewers should reach the API only through the page or a proxy that limits them to
+`/review` and `/v1/reviews`. Without a proxy, reviewer names are whatever the client sends,
+so `withheld` is only as good as the names: someone could claim under another name to see
+an answer that person revealed. Behind the [authenticating proxy](#reviewer-identity) it is
+evidence. The CLI reads the database, so `withheld` means nothing for labels given by
+someone who can query it. Labels are recorded with their exposure but not yet treated
+differently by refits.
 
 ### Reviewer identity
 
@@ -1353,6 +1446,7 @@ truth, segment) for use elsewhere.
 | `dgate_rate_limited_total` | `route` | Requests answered `429` |
 | `dgate_outcomes_recorded_total` | `source`, `created` | Outcomes over HTTP; `created="false"` for duplicates |
 | `dgate_review_identity_rejected_total` | `reason` | Review actions refused because the reviewer couldn't be established ([reviewer identity](#reviewer-identity)) |
+| `dgate_review_reveals_total` | `question`, `withheld` | Reviewers who asked to see the model's answer of a human item they held, once per reviewer and item ([blind and assisted labels](#blind-and-assisted-labels)) |
 | `dgate_build_info` | `version` | |
 
 Labels stay low-cardinality: question ids come from the catalog and routes are templates,

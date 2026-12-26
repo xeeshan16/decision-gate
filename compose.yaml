@@ -56,6 +56,8 @@ services:
       # secret it sends in X-Dgate-Proxy-Secret. Empty: the client names the reviewer.
       DGATE_REVIEWER_HEADER: ${DGATE_REVIEWER_HEADER:-}
       DGATE_REVIEWER_PROXY_SECRET: ${DGATE_REVIEWER_PROXY_SECRET:-}
+      # Keep the model's answer out of review responses for human items until revealed.
+      DGATE_REVIEW_WITHHOLD_ANSWERS: ${DGATE_REVIEW_WITHHOLD_ANSWERS:-false}
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
     depends_on:
       migrate:

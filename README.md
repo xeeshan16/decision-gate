@@ -182,7 +182,9 @@ traffic in **shadow mode** and be compared with the primary on the same labeled 
 - Review queue: SLA deadlines, leased claims with `SKIP LOCKED`, resolution as outcome,
   backlog, SLA and agreement statistics.
 - A [reviewer page](docs/GUIDE.md#the-reviewer-page) at `/review` to work that queue in a
-  browser. It hides the model's answer on `human` items until the reviewer asks for it.
+  browser. It hides the model's answer on `human` items until the reviewer asks for it, and
+  every label records whether it was given [blind or with the answer in
+  view](docs/GUIDE.md#blind-and-assisted-labels); the API can withhold the answer outright.
 - [Reviewer identity](docs/GUIDE.md#reviewer-identity) from an authenticating proxy's
   header (with an optional shared secret), and a record of how each label's reviewer was
   known: `proxy`, `client` or `cli`.
@@ -427,9 +429,10 @@ CI runs on every push:
 
 ## What I'd do next
 
-- **Record reveals.** Whether a reviewer looked at the model's answer before deciding a
-  `human` item isn't stored, so labels given with the answer in view can't be told from
-  blind ones.
+- **Treat assisted labels differently in fits.** Labels now say whether the reviewer had
+  seen the model's answer, but refits and threshold selection still use them all alike. An
+  option to leave `revealed` labels out, or to report a fit's quality on blind labels only,
+  is the next step.
 - **Segments in shadow comparisons.** Shadow mode and routing-tail promotion still compare
   auto tiers over all traffic, not segment by segment.
 
