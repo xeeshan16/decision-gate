@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import uuid
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Annotated, Any, TypeVar
 
@@ -16,6 +17,7 @@ from decision_gate.questions import Answer
 from decision_gate.reviewer_identity import IdentityMode, ReviewerIdentity
 from decision_gate.reviews import (
     MAX_NOTE_LENGTH,
+    AnswerExposure,
     InvalidResolutionError,
     QueueStats,
     ResolvedVia,
@@ -23,6 +25,7 @@ from decision_gate.reviews import (
     ReviewState,
     ReviewTier,
     Verdict,
+    answer_hidden_from,
     as_utc,
     is_overdue,
     item_state,
@@ -57,8 +60,14 @@ class ReviewDecisionOut(BaseModel):
     """What a reviewer needs to see to handle the decision."""
 
     id: uuid.UUID
-    answer: Answer = Field(description="The backend's proposed answer.")
-    confidence: float
+    withheld: bool = Field(
+        default=False,
+        description="The model's answer is left out of this response: answer, confidence, "
+        "calibrated_confidence, probabilities and routing_reason are null, and answer_set "
+        "is null or in a fixed order that doesn't name the pick. POST .../reveal shows it.",
+    )
+    answer: Answer | None = Field(description="The backend's proposed answer.")
+    confidence: float | None
     calibrated_confidence: float | None
     answer_set: list[Answer] | None = Field(
         description="Conformal answer set, when the policy asks for one."
@@ -69,6 +78,47 @@ class ReviewDecisionOut(BaseModel):
     backend: str
     model_version: str
     created_at: datetime
+
+    @classmethod
+    def build(cls, decision: DecisionRecord, *, withheld: bool) -> ReviewDecisionOut:
+        shown = cls(
+            id=decision.id,
+            answer=decision.answer,
+            confidence=decision.confidence,
+            calibrated_confidence=decision.calibrated_confidence,
+            answer_set=decision.answer_set,
+            routing_reason=decision.routing_reason,
+            input=decision.input,
+            probabilities=decision.probabilities,
+            backend=decision.backend,
+            model_version=decision.model_version,
+            created_at=as_utc(decision.created_at),
+        )
+        if not withheld:
+            return shown
+        return shown.model_copy(
+            update={
+                "withheld": True,
+                "answer": None,
+                "confidence": None,
+                "calibrated_confidence": None,
+                "probabilities": None,
+                # The reason quotes the confidence it compared with a threshold.
+                "routing_reason": None,
+                "answer_set": _set_without_the_pick(decision.answer_set),
+            }
+        )
+
+
+def _set_without_the_pick(answer_set: list[Answer] | None) -> list[Answer] | None:
+    """The conformal set, as far as it doesn't give the model's answer away.
+
+    The stored set is sorted by probability, so its first member is the pick; a fixed
+    order hides that. A set of one answer *is* the pick, so it is left out.
+    """
+    if answer_set is None or len(answer_set) < 2:
+        return None
+    return sorted(answer_set, key=lambda value: json.dumps(value, sort_keys=True))
 
 
 class ReviewItemOut(BaseModel):
@@ -102,12 +152,31 @@ class ReviewItemOut(BaseModel):
         "or resolved before this was recorded."
     )
     note: str | None
+    answer_withheld: bool = Field(
+        description="Queued while DGATE_REVIEW_WITHHOLD_ANSWERS was on: until it is resolved, "
+        "responses leave out the model's answer, except to a reviewer who revealed it."
+    )
+    revealed_by: list[str] = Field(
+        description="Reviewers who asked to see the model's answer while holding the item."
+    )
+    revealed_at: datetime | None = Field(description="When it was first revealed.")
+    answer_exposure: AnswerExposure | None = Field(
+        description="Set on resolution: withheld (the API never sent the model's answer to "
+        "the reviewer), revealed (they asked to see it) or sent (it was in the responses and "
+        "nobody asked). Null when unresolved or resolved before this was recorded."
+    )
     decision: ReviewDecisionOut
 
     @classmethod
     def build(
-        cls, item: ReviewItemRecord, decision: DecisionRecord, now: datetime
+        cls,
+        item: ReviewItemRecord,
+        decision: DecisionRecord,
+        now: datetime,
+        *,
+        viewer: str | None = None,
     ) -> ReviewItemOut:
+        """``viewer`` is the reviewer this response goes to, when an action established it."""
         return cls(
             id=item.id,
             decision_id=item.decision_id,
@@ -129,19 +198,11 @@ class ReviewItemOut(BaseModel):
             agreed=item.agreed,
             resolved_via=item.resolved_via,
             note=item.note,
-            decision=ReviewDecisionOut(
-                id=decision.id,
-                answer=decision.answer,
-                confidence=decision.confidence,
-                calibrated_confidence=decision.calibrated_confidence,
-                answer_set=decision.answer_set,
-                routing_reason=decision.routing_reason,
-                input=decision.input,
-                probabilities=decision.probabilities,
-                backend=decision.backend,
-                model_version=decision.model_version,
-                created_at=as_utc(decision.created_at),
-            ),
+            answer_withheld=item.answer_withheld,
+            revealed_by=list(item.revealed_to or []),
+            revealed_at=_opt(item.revealed_at),
+            answer_exposure=item.answer_exposure,
+            decision=ReviewDecisionOut.build(decision, withheld=answer_hidden_from(item, viewer)),
         )
 
 
@@ -167,6 +228,12 @@ class ClaimIn(BaseModel):
 
 
 class ReleaseIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reviewer: Reviewer = None
+
+
+class RevealIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     reviewer: Reviewer = None
@@ -214,6 +281,12 @@ class BacklogOut(BaseModel):
     oldest_waiting_minutes: float
 
 
+class ExposureStatsOut(BaseModel):
+    resolved: int
+    agreement_rate: float = Field(description="Share where the backend's answer was correct.")
+    agreement_interval: tuple[float, float] = Field(description="95% Wilson interval.")
+
+
 class QueueStatsOut(BaseModel):
     question: str
     question_version: int
@@ -233,6 +306,10 @@ class QueueStatsOut(BaseModel):
         description="Share of resolved items where the backend's answer was correct."
     )
     agreement_interval: tuple[float, float] | None = Field(description="95% Wilson interval.")
+    by_exposure: dict[AnswerExposure, ExposureStatsOut] = Field(
+        description="Resolved items per answer exposure, with their agreement. Higher "
+        "agreement when the answer was revealed than when it was withheld is anchoring."
+    )
 
     @classmethod
     def from_stats(cls, stats: QueueStats) -> QueueStatsOut:
@@ -253,6 +330,14 @@ class QueueStatsOut(BaseModel):
             corrected=stats.corrected,
             agreement_rate=stats.agreement_rate,
             agreement_interval=stats.agreement_interval,
+            by_exposure={
+                exposure: ExposureStatsOut(
+                    resolved=tally.resolved,
+                    agreement_rate=tally.agreement_rate,
+                    agreement_interval=tally.agreement_interval,
+                )
+                for exposure, tally in sorted(stats.by_exposure.items())
+            },
         )
 
 
@@ -268,7 +353,14 @@ IDENTITY_ERRORS: dict[int | str, dict[str, Any]] = {
 }
 
 
-def reviews_router(reviews: ReviewService, identity: ReviewerIdentity | None = None) -> APIRouter:
+def reviews_router(
+    reviews: ReviewService,
+    identity: ReviewerIdentity | None = None,
+    *,
+    on_reveal: Callable[[str, bool], None] | None = None,
+) -> APIRouter:
+    """``on_reveal(question, withheld)`` is called the first time a reviewer reveals an
+    item's answer."""
     api = APIRouter(prefix="/v1/reviews", tags=["reviews"])
     identity = identity or ReviewerIdentity()
 
@@ -282,8 +374,10 @@ def reviews_router(reviews: ReviewService, identity: ReviewerIdentity | None = N
         except InvalidResolutionError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    def out(found: tuple[ReviewItemRecord, DecisionRecord]) -> ReviewItemOut:
-        return ReviewItemOut.build(found[0], found[1], reviews.now())
+    def out(
+        found: tuple[ReviewItemRecord, DecisionRecord], viewer: str | None = None
+    ) -> ReviewItemOut:
+        return ReviewItemOut.build(found[0], found[1], reviews.now(), viewer=viewer)
 
     @api.get("")
     async def list_reviews(
@@ -298,6 +392,10 @@ def reviews_router(reviews: ReviewService, identity: ReviewerIdentity | None = N
                 description="Only items resolved this way, e.g. client to audit unverified ones."
             ),
         ] = None,
+        answer_exposure: Annotated[
+            AnswerExposure | None,
+            Query(description="Only items resolved with this exposure, e.g. revealed."),
+        ] = None,
         limit: Annotated[int, Query(ge=1, le=1000)] = 100,
     ) -> dict[str, list[ReviewItemOut]]:
         """Review items, earliest deadline first."""
@@ -308,6 +406,7 @@ def reviews_router(reviews: ReviewService, identity: ReviewerIdentity | None = N
             claimed_by=claimed_by,
             overdue=overdue,
             resolved_via=resolved_via,
+            answer_exposure=answer_exposure,
             limit=limit,
         )
         now = reviews.now()
@@ -382,7 +481,7 @@ def reviews_router(reviews: ReviewService, identity: ReviewerIdentity | None = N
         )
         if found is None:
             return Response(status_code=status.HTTP_204_NO_CONTENT)
-        return out(found)
+        return out(found, reviewer)
 
     @api.post("/backfill")
     async def backfill() -> dict[str, int]:
@@ -398,14 +497,34 @@ def reviews_router(reviews: ReviewService, identity: ReviewerIdentity | None = N
         """Claim this item, or renew your own claim on it."""
         reviewer, _ = identity.reviewer(http, request.reviewer)
         return out(
-            await guarded(reviews.claim(item_id, reviewer, lease_minutes=request.lease_minutes))
+            await guarded(reviews.claim(item_id, reviewer, lease_minutes=request.lease_minutes)),
+            reviewer,
         )
 
     @api.post("/{item_id}/release", responses={**ERRORS, **IDENTITY_ERRORS})
     async def release(item_id: uuid.UUID, request: ReleaseIn, http: Request) -> ReviewItemOut:
         """Give the item back to the queue without resolving it."""
         reviewer, _ = identity.reviewer(http, request.reviewer)
-        return out(await guarded(reviews.release(item_id, reviewer)))
+        return out(await guarded(reviews.release(item_id, reviewer)), reviewer)
+
+    @api.post(
+        "/{item_id}/reveal",
+        responses={
+            **ERRORS,
+            **IDENTITY_ERRORS,
+            409: {"description": "Not held by this reviewer under a live claim."},
+            422: {"description": "A verify item: its answer is shown to be confirmed."},
+        },
+    )
+    async def reveal(item_id: uuid.UUID, request: RevealIn, http: Request) -> ReviewItemOut:
+        """Show the model's answer to the reviewer holding the item, and record that they
+        saw it. Their resolution is then recorded as ``revealed``, so labels given with the
+        answer in view can be told from blind ones."""
+        reviewer, _ = identity.reviewer(http, request.reviewer)
+        item, decision, first = await guarded(reviews.reveal(item_id, reviewer))
+        if first and on_reveal is not None:
+            on_reveal(item.question_id, item.answer_withheld)
+        return out((item, decision), reviewer)
 
     @api.post(
         "/{item_id}/resolve",
@@ -446,6 +565,7 @@ __all__ = [
     "ClaimNextIn",
     "IdentityOut",
     "ResolveIn",
+    "RevealIn",
     "ReviewItemOut",
     "reviews_router",
 ]

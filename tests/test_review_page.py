@@ -8,6 +8,7 @@ is enough here; the queue itself is tested on PostgreSQL in ``test_reviews.py``.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import threading
@@ -32,6 +33,7 @@ from decision_gate.db import migrate
 from decision_gate.db.models import DecisionRecord
 from decision_gate.questions import QuestionCatalog
 from decision_gate.review_ui import SECURITY_HEADERS
+from decision_gate.reviews import ReviewSla
 from tests.test_reviews import enqueue, make_decision
 
 BROWSER = os.environ.get("DGATE_TEST_BROWSER")
@@ -106,6 +108,7 @@ def elsewhere(work: Callable[..., None], *args: Any) -> None:
 class Site:
     url: str
     database_url: str
+    sla: ReviewSla = field(default_factory=ReviewSla)
     made: int = field(default=0)
 
     def add(self, tier: str, **fields: Any) -> DecisionRecord:
@@ -120,7 +123,7 @@ class Site:
         for name, value in fields.items():
             setattr(decision, name, value)
         self.made += 1
-        elsewhere(enqueue, self.database_url, decision)
+        elsewhere(enqueue, self.database_url, decision, self.sla)
         return decision
 
     def items(self, **params: str) -> list[dict[str, Any]]:
@@ -142,8 +145,9 @@ def site(
     database_url = f"sqlite+aiosqlite:///{tmp_path / 'dgate.db'}"
     elsewhere(migrate.upgrade, database_url)
     extra: dict[str, Any] = getattr(request, "param", {})
+    settings = Settings(database_url=database_url, **extra)
     app = create_app(
-        Settings(database_url=database_url, **extra),
+        settings,
         catalog=example_catalog,
         backend=FakeBackend(),
     )
@@ -155,7 +159,7 @@ def site(
         assert time.monotonic() < deadline, "the server did not start"
         time.sleep(0.01)
     port = server.servers[0].sockets[0].getsockname()[1]
-    yield Site(f"http://127.0.0.1:{port}", database_url)
+    yield Site(f"http://127.0.0.1:{port}", database_url, settings.review_sla)
     server.should_exit = True
     thread.join(timeout=10)
 
@@ -239,6 +243,8 @@ def test_a_human_item_is_decided_before_the_model_is_seen(page: Page, site: Site
     assert (item["state"], item["resolved_by"], item["verdict"]) == ("resolved", "ann", "decided")
     assert (item["resolution"], item["agreed"]) == ("account", False)
     assert item["note"] == "address was wrong"
+    # The answer was in the API's responses, but the reviewer never asked to see it.
+    assert (item["revealed_by"], item["answer_exposure"]) == ([], "sent")
 
 
 @needs_browser
@@ -254,6 +260,11 @@ def test_showing_the_model_keeps_what_was_picked(page: Page, site: Site) -> None
     # "other" moves to the front, and the pick moves with its answer, not its position.
     expect(page.locator(".option.likely span")).to_have_text(["other"])
     expect(page.get_by_label("technical")).to_be_checked()
+    # Showing it went through the API, so the label will say it was given in view of it.
+    assert site.items()[0]["revealed_by"] == ["ann"]
+    page.get_by_role("button", name="Record answer").click()
+    expect(page.locator("#message")).to_contain_text("Recorded technical")
+    assert site.items()[0]["answer_exposure"] == "revealed"
 
 
 @needs_browser
@@ -546,3 +557,111 @@ def test_behind_a_proxy_without_a_sign_in_nothing_can_be_claimed(page: Page, sit
     page.keyboard.press("n")
     page.wait_for_timeout(300)
     assert site.item(decision)["state"] == "available"
+
+
+# --- Withheld answers ---------------------------------------------------------------------
+
+WITHHELD = {"review_withhold_answers": True}
+
+
+def watch_reviews(page: Page) -> list[dict[str, Any]]:
+    """Every review item the page receives from the API, in order."""
+    seen: list[dict[str, Any]] = []
+
+    def collect(response: Any) -> None:
+        if "/v1/reviews" not in response.url or response.request.method != "POST":
+            return
+        if response.status != 200 and response.status != 201:
+            return
+        body = response.json()
+        seen.append(body.get("item", body))
+
+    page.on("response", collect)
+    return seen
+
+
+@needs_browser
+@pytest.mark.parametrize("site", [WITHHELD], indirect=True)
+def test_a_withheld_answer_reaches_the_page_only_when_asked_for(page: Page, site: Site) -> None:
+    decision = site.add(
+        "human",
+        question="ticket.queue",
+        answer="shipping",
+        answer_set=["shipping", "account"],
+        routing_reason="calibrated 0.612 is below the auto threshold",
+    )
+    received = watch_reviews(page)
+    open_as(page, site)
+    claim(page)
+    expect(page.locator("#model")).to_contain_text("recorded with your answer")
+    # The set is still offered first, and the page never had the pick to give away.
+    expect(page.locator(".option.likely span")).to_have_text(["account", "shipping"])
+    page.get_by_label("billing").check()
+    [claimed] = received
+    assert claimed["decision"]["withheld"] is True
+    assert claimed["decision"]["answer"] is None
+    assert claimed["decision"]["routing_reason"] is None
+    assert "0.612" not in json.dumps(claimed)
+
+    page.get_by_role("button", name="Show it").click()
+    expect(page.locator("#model")).to_contain_text("shipping · 60.0% likely to be right")
+    expect(page.locator("#model")).to_contain_text("Why a person: calibrated 0.612")
+    expect(page.get_by_label("billing")).to_be_checked()
+    assert received[-1]["decision"]["answer"] == "shipping"
+
+    page.get_by_role("button", name="Record answer").click()
+    expect(page.locator("#message")).to_contain_text("The model said shipping, which was wrong.")
+    item = site.item(decision)
+    assert (item["revealed_by"], item["answer_exposure"]) == (["ann"], "revealed")
+
+
+@needs_browser
+@pytest.mark.parametrize("site", [WITHHELD], indirect=True)
+def test_a_blind_label_is_recorded_as_withheld(page: Page, site: Site) -> None:
+    decision = site.add("human", answer=True)
+    received = watch_reviews(page)
+    open_as(page, site)
+    claim(page)
+    page.get_by_role("radio", name="No").check()
+    page.get_by_role("button", name="Record answer").click()
+    # The resolved item carries the answer the claim withheld.
+    expect(page.locator("#message")).to_contain_text("The model said Yes, which was wrong.")
+    assert [r["decision"]["withheld"] for r in received] == [True, False]
+    item = site.item(decision)
+    assert (item["revealed_by"], item["answer_exposure"]) == ([], "withheld")
+
+
+@needs_browser
+@pytest.mark.parametrize("site", [WITHHELD], indirect=True)
+def test_a_reload_keeps_a_revealed_answer_on_screen(page: Page, site: Site) -> None:
+    site.add("human", answer=True)
+    open_as(page, site)
+    page.get_by_label("Claim the next item").uncheck()
+    claim(page)
+    expect(page.locator("#model")).not_to_contain_text("likely to be right")
+    page.reload()
+    expect(page.locator("#model")).to_contain_text("Show it")
+    page.get_by_role("button", name="Show it").click()
+    expect(page.locator("#model")).to_contain_text("Yes · 60.0% likely to be right")
+    page.reload()
+    # The list shows it withheld; the page asks again as the item's holder.
+    expect(page.locator("#model")).to_contain_text("Yes · 60.0% likely to be right")
+    assert site.items()[0]["claims"] == 1
+
+
+@needs_browser
+@pytest.mark.parametrize("site", [WITHHELD], indirect=True)
+def test_revealing_an_item_that_was_lost_says_so(page: Page, site: Site) -> None:
+    decision = site.add("human", answer=True)
+    open_as(page, site)
+    claim(page)
+    item = site.item(decision)
+    # Its outcome arrives from elsewhere while the reviewer is deciding.
+    response = httpx.post(
+        f"{site.url}/v1/outcomes", json={"decision_id": item["decision_id"], "outcome": True}
+    )
+    assert response.status_code == 201, response.text
+    page.get_by_role("button", name="Show it").click()
+    expect(page.locator("#message")).to_contain_text("This item is gone")
+    expect(page.locator("#message")).to_contain_text("superseded")
+    expect(page.locator("#item .prompt")).to_have_count(0)

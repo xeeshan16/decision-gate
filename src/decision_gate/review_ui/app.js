@@ -2,6 +2,11 @@
 // Behind an authenticating proxy (DGATE_REVIEWER_HEADER) the API says who is signed in,
 // and the page uses that name instead of asking for one.
 //
+// On a human item the model's answer stays hidden until the reviewer asks for it, and
+// asking goes through the API, which records it: the label is then known to have been given
+// with the answer in view. With DGATE_REVIEW_WITHHOLD_ANSWERS the API doesn't even send
+// the answer until then.
+//
 // Inputs and model answers are untrusted text. Everything on the page is built with
 // el() from text nodes; nothing here assigns HTML, and the page's policy forbids it.
 "use strict";
@@ -15,7 +20,7 @@ const $ = (id) => document.getElementById(id);
 const state = {
   item: null, // the review item this reviewer holds
   question: null, // its question, at the version the decision was made under
-  revealed: false, // the model's answer is on screen
+  revealed: false, // the model's answer is on screen (and the API has recorded that)
   busy: false,
   skipped: new Set(), // item ids released here; claims leave them out
   clockOffsetMs: 0, // server clock minus this browser's clock
@@ -186,8 +191,9 @@ const reviewer = () => {
 const nameLocked = () => state.signedIn !== null || state.signedOut || state.item !== null;
 
 // On a human item the model's answer stays hidden: the person decides from scratch, and
-// the model is then measured against what they say.
-const modelHidden = () => state.item.tier === "human" && !state.revealed;
+// the model is then measured against what they say. A withheld answer isn't here to show.
+const modelHidden = () =>
+  state.item.decision.withheld || (state.item.tier === "human" && !state.revealed);
 
 function likelyAnswers() {
   const set = state.item.decision.answer_set;
@@ -236,6 +242,7 @@ function modelView() {
         { class: "muted" },
         "Hidden so it doesn't sway you: your answer is what the model is measured against. ",
         el("button", { type: "button", class: "link", id: "reveal", onclick: reveal }, "Show it"),
+        " (recorded with your answer)",
       ),
     );
   }
@@ -389,16 +396,27 @@ function renderItem() {
   updateControls();
 }
 
-// Redraw the parts that show the model's answer, keeping what the reviewer picked or typed.
+// Ask the API for the model's answer, which records that this reviewer saw it, then redraw
+// the parts that show it, keeping what the reviewer picked or typed.
 function reveal() {
-  const form = $("form");
-  const picked = form.elements.answer ? pickedAnswer() : undefined;
-  const typed = form.elements.score?.value;
-  state.revealed = true;
-  $("model").replaceWith(modelView());
-  $("answer").replaceWith(answerView());
-  if (picked !== undefined) pick(choices().indexOf(picked));
-  if (typed) form.elements.score.value = typed;
+  return exclusive(async () => {
+    const form = $("form");
+    const picked = form.elements.answer ? pickedAnswer() : undefined;
+    const typed = form.elements.score?.value;
+    let item;
+    try {
+      item = await api(`v1/reviews/${state.item.id}/reveal`, { reviewer: reviewer() });
+    } catch (error) {
+      await lost(error);
+      return;
+    }
+    state.item = item;
+    state.revealed = true;
+    $("model").replaceWith(modelView());
+    $("answer").replaceWith(answerView());
+    if (picked !== undefined) pick(choices().indexOf(picked));
+    if (typed) form.elements.score.value = typed;
+  });
 }
 
 function useModelScore() {
@@ -436,7 +454,7 @@ function tick() {
 
 function updateControls() {
   $("next").disabled = state.busy || state.item !== null || !reviewer();
-  for (const id of ["record", "skip", "renew"]) if ($(id)) $(id).disabled = state.busy;
+  for (const id of ["record", "skip", "renew", "reveal"]) if ($(id)) $(id).disabled = state.busy;
 }
 
 // One action at a time, so a double click can't claim or record twice.
@@ -467,7 +485,8 @@ async function show(item) {
   }
   state.item = item;
   state.question = question;
-  state.revealed = false;
+  // Someone who already revealed this item (before a skip or a reload) has seen it.
+  state.revealed = Boolean(item && item.revealed_by.includes(reviewer()));
   renderItem();
   if (item) {
     window.scrollTo(0, 0);
@@ -563,9 +582,10 @@ function submit(event) {
       return;
     }
     const verdict = result.correct ? "which counts as right" : "which was wrong";
+    // The resolved item carries the model's answer even when the claim withheld it.
     const recorded =
       `Recorded ${answerText(result.item.resolution)} for ${item.question}. ` +
-      `The model said ${answerText(item.decision.answer)}, ${verdict}.`;
+      `The model said ${answerText(result.item.decision.answer)}, ${verdict}.`;
     say(recorded, "good");
     await show(null);
     if ($("keep-going").checked) await claimNext(recorded);
@@ -573,12 +593,21 @@ function submit(event) {
   });
 }
 
-// After a reload, go on with the item this reviewer still holds.
+// After a reload, go on with the item this reviewer still holds. The list shows it as
+// anyone would see it, so renew the claim to get it as its holder sees it.
 async function resume() {
   if (!reviewer()) return;
   const query = new URLSearchParams({ state: "claimed", claimed_by: reviewer(), limit: "1" });
   const { items } = await api(`v1/reviews?${query}`);
-  if (items.length) await show(items[0]);
+  if (!items.length) return;
+  let item;
+  try {
+    item = await api(`v1/reviews/${items[0].id}/claim`, { reviewer: reviewer() });
+  } catch (error) {
+    if (error.status !== 409) throw error;
+    return; // the lease ran out and someone else took it meanwhile
+  }
+  await show(item);
 }
 
 function onKey(event) {

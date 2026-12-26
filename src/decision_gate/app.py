@@ -890,7 +890,9 @@ def create_app(
     )
     app.include_router(
         reviews_router(
-            review_service, settings.reviewer_identity(telemetry.record_identity_rejected)
+            review_service,
+            settings.reviewer_identity(telemetry.record_identity_rejected),
+            on_reveal=telemetry.record_reveal,
         )
     )
     if settings.review_ui_enabled:

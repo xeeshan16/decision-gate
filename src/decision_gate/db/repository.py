@@ -995,6 +995,15 @@ def _available(now: datetime) -> Any:
     )
 
 
+def exposure_for(item: ReviewItemRecord, reviewer: str) -> str:
+    """What ``reviewer`` could have seen of the model's answer before resolving ``item``:
+    ``revealed`` if they asked to see it, else ``withheld`` if the API never sent it, else
+    ``sent``."""
+    if reviewer in (item.revealed_to or []):
+        return "revealed"
+    return "withheld" if item.answer_withheld else "sent"
+
+
 def _aware(moment: datetime | None) -> datetime | None:
     # SQLite drops the offset; values are stored in UTC.
     if moment is None or moment.tzinfo is not None:
@@ -1016,6 +1025,7 @@ class ReviewStatRow:
     resolved_at: datetime | None
     verdict: str | None
     agreed: bool | None
+    answer_exposure: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1071,6 +1081,7 @@ class ReviewRepository:
         claimed_by: str | None = None,
         overdue: bool | None = None,
         resolved_via: str | None = None,
+        answer_exposure: str | None = None,
         limit: int = 100,
     ) -> list[tuple[ReviewItemRecord, DecisionRecord]]:
         """Items with their decisions, earliest deadline first.
@@ -1101,6 +1112,8 @@ class ReviewRepository:
             query = query.where(ReviewItemRecord.claimed_by == claimed_by)
         if resolved_via is not None:
             query = query.where(ReviewItemRecord.resolved_via == resolved_via)
+        if answer_exposure is not None:
+            query = query.where(ReviewItemRecord.answer_exposure == answer_exposure)
         if overdue is not None:
             late = or_(
                 and_(ReviewItemRecord.status.in_(UNRESOLVED), ReviewItemRecord.due_at < now),
@@ -1232,6 +1245,36 @@ class ReviewRepository:
                 else _unavailable(item)
             )
 
+    async def reveal(
+        self, item_id: uuid.UUID, reviewer: str, *, now: datetime
+    ) -> tuple[ReviewItemRecord, bool]:
+        """Record that ``reviewer`` asked to see the model's answer of an item they hold
+        under a live lease. Returns ``(item, first)``; ``first`` is false when they had
+        already revealed it. Anyone else, and an item that has left the queue, conflict."""
+        async with self._sessions() as session:
+            item = await session.get(ReviewItemRecord, item_id, with_for_update=True)
+            if item is None:  # pragma: no cover - the service looked it up first
+                raise ReviewNotFoundError(f"unknown review item {item_id}")
+            if item.status not in UNRESOLVED:
+                raise ReviewConflictError(_unavailable(item))
+            held = _aware(item.claim_expires_at)
+            live = item.status == "claimed" and held is not None and held > now
+            if live and item.claimed_by != reviewer:
+                raise ReviewConflictError(_unavailable(item))
+            if not live:
+                raise ReviewConflictError(
+                    f"review item {item_id} is not claimed by {reviewer}: claim it first"
+                )
+            seen = list(item.revealed_to or [])
+            first = reviewer not in seen
+            if first:
+                # A new list, so the JSON column is seen as changed.
+                item.revealed_to = [*seen, reviewer]
+                item.revealed_at = item.revealed_at or now
+                await session.commit()
+                await session.refresh(item)
+            return item, first
+
     async def resolve(
         self,
         item_id: uuid.UUID,
@@ -1279,6 +1322,7 @@ class ReviewRepository:
             item.agreed = outcome.correct
             item.note = note
             item.resolved_via = via
+            item.answer_exposure = exposure_for(item, reviewer)
             if item.claimed_by != reviewer:
                 # Resolved without a claim (or after someone's lease ran out): record who
                 # actually did the work.
@@ -1361,6 +1405,7 @@ class ReviewRepository:
             ReviewItemRecord.resolved_at,
             ReviewItemRecord.verdict,
             ReviewItemRecord.agreed,
+            ReviewItemRecord.answer_exposure,
         ).order_by(
             ReviewItemRecord.question_id, ReviewItemRecord.question_version, ReviewItemRecord.tier
         )
@@ -1387,6 +1432,7 @@ class ReviewRepository:
                         resolved_at=resolved,
                         verdict=row[8],
                         agreed=row[9],
+                        answer_exposure=row[10],
                     )
                 )
             return rows

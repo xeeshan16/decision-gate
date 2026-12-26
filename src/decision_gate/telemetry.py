@@ -132,6 +132,14 @@ class Telemetry:
             registry=r,
         )
 
+        self.review_reveals = Counter(
+            "dgate_review_reveals",
+            "Reviewers who asked to see the model's answer of a human item they held (once "
+            "per reviewer and item), by question and whether the API had withheld it.",
+            ["question", "withheld"],
+            registry=r,
+        )
+
     # Recording helpers, so callers do not depend on label names.
 
     def record_backend_call(self, backend: str, result: BackendResult, seconds: float) -> None:
@@ -147,6 +155,9 @@ class Telemetry:
 
     def record_identity_rejected(self, reason: str) -> None:
         self.review_identity_rejected.labels(reason).inc()
+
+    def record_reveal(self, question: str, withheld: bool) -> None:
+        self.review_reveals.labels(question, "true" if withheld else "false").inc()
 
     def circuit_listener(self, backend: str) -> Callable[[CircuitState, CircuitState], None]:
         """A breaker ``on_state_change`` callback that keeps the gauge and counter current."""

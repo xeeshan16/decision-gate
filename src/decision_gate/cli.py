@@ -1884,8 +1884,8 @@ def _minutes(value: float | None) -> str:
     return f"{value / 60:.1f}h"
 
 
-def _item_line(item: Any, decision: Any, now: datetime) -> str:
-    from decision_gate.reviews import as_utc, is_overdue, item_state
+def _item_line(item: Any, decision: Any, now: datetime, viewer: str | None = None) -> str:
+    from decision_gate.reviews import answer_hidden_from, as_utc, is_overdue, item_state
 
     state = item_state(item, now)
     due = as_utc(item.due_at)
@@ -1893,16 +1893,23 @@ def _item_line(item: Any, decision: Any, now: datetime) -> str:
     who = f" by {item.resolved_by or item.claimed_by}" if state in ("claimed", "resolved") else ""
     if state == "resolved" and item.resolved_via is not None:
         who += f" (via {item.resolved_via})"
-    calibrated = (
-        "-" if decision.calibrated_confidence is None else f"{decision.calibrated_confidence:.3f}"
-    )
+    if answer_hidden_from(item, viewer):
+        model = "answer withheld (dgate reviews reveal)"
+    else:
+        calibrated = (
+            "-"
+            if decision.calibrated_confidence is None
+            else f"{decision.calibrated_confidence:.3f}"
+        )
+        model = f"answer {json.dumps(decision.answer)} (calibrated {calibrated})"
     line = (
         f"{item.id}  {item.question_key:<28} {item.tier:<6} {state}{who}{late}  "
-        f"due {due:%Y-%m-%d %H:%M}Z  answer {json.dumps(decision.answer)} "
-        f"(calibrated {calibrated})"
+        f"due {due:%Y-%m-%d %H:%M}Z  {model}"
     )
     if item.resolution is not None:
         line += f" -> {json.dumps(item.resolution)} [{item.verdict}]"
+        if item.answer_exposure is not None:
+            line += f" ({item.answer_exposure})"
     return line
 
 
@@ -1943,15 +1950,24 @@ def reviews_list(
             "--via", help="Only items resolved this way: proxy (verified), client or cli."
         ),
     ] = None,
+    exposure: Annotated[
+        str | None,
+        typer.Option(
+            "--exposure",
+            help="Only items resolved with this exposure to the model's answer: withheld, "
+            "revealed or sent.",
+        ),
+    ] = None,
     limit: Annotated[int, typer.Option(min=1, max=10_000)] = 50,
     url: DatabaseURL = None,
 ) -> None:
     """Review items, earliest deadline first."""
-    from decision_gate.reviews import RESOLVED_VIA, REVIEW_STATES, REVIEW_TIERS
+    from decision_gate.reviews import ANSWER_EXPOSURES, RESOLVED_VIA, REVIEW_STATES, REVIEW_TIERS
 
     _check_choice(state, REVIEW_STATES, "--state")
     _check_choice(tier, REVIEW_TIERS, "--tier")
     _check_choice(via, RESOLVED_VIA, "--via")
+    _check_choice(exposure, ANSWER_EXPOSURES, "--exposure")
 
     async def work(service: Any) -> tuple[list[Any], datetime]:
         found = await service.find(
@@ -1960,6 +1976,7 @@ def reviews_list(
             tier=tier,
             overdue=overdue,
             resolved_via=via,
+            answer_exposure=exposure,
             limit=limit,
         )
         return found, service.now()
@@ -2005,11 +2022,37 @@ def reviews_claim(
         typer.echo("nothing is waiting")
         return
     claimed, decision = found
-    typer.echo(_item_line(claimed, decision, now))
-    if decision.answer_set is not None:
-        typer.echo(f"  answer set: {json.dumps(decision.answer_set)}")
+    typer.echo(_item_line(claimed, decision, now, reviewer))
+    _echo_answer_set(claimed, decision, reviewer)
     if decision.input is not None:
         typer.echo(f"  input: {json.dumps(decision.input, sort_keys=True)}")
+
+
+def _echo_answer_set(item: Any, decision: Any, viewer: str) -> None:
+    from decision_gate.reviews import answer_hidden_from
+    from decision_gate.reviews_api import ReviewDecisionOut
+
+    shown = ReviewDecisionOut.build(decision, withheld=answer_hidden_from(item, viewer))
+    if shown.answer_set is not None:
+        typer.echo(f"  answer set: {json.dumps(shown.answer_set)}")
+
+
+@reviews_app.command("reveal")
+def reviews_reveal(
+    item: ReviewIdArgument, reviewer: ReviewerOption, url: DatabaseURL = None
+) -> None:
+    """Show the model's answer of a human item you hold, and record that you saw it."""
+    item_id = _item_id(item)
+
+    async def work(service: Any) -> tuple[Any, Any, datetime]:
+        revealed, decision, _first = await service.reveal(item_id, reviewer)
+        return revealed, decision, service.now()
+
+    revealed, decision, now = _run_review(url, work)
+    typer.echo(_item_line(revealed, decision, now, reviewer))
+    _echo_answer_set(revealed, decision, reviewer)
+    if decision.routing_reason:
+        typer.echo(f"  routing reason: {decision.routing_reason}")
 
 
 @reviews_app.command("release")
@@ -2105,6 +2148,16 @@ def reviews_stats(
             f"{_fmt(s.sla_hit_rate, '.1%'):>8} {_minutes(s.median_minutes):>7} "
             f"{_minutes(s.p90_minutes):>6} {_fmt(s.agreement_rate, '.1%'):>6}"
         )
+    exposed = [s for s in stats if s.by_exposure]
+    if exposed:
+        typer.echo("agreement by exposure to the model's answer (resolved items):")
+    for s in exposed:
+        parts = [
+            f"{name} {tally.resolved} ({tally.agreement_rate:.1%}, 95% "
+            f"{tally.agreement_interval[0]:.1%}-{tally.agreement_interval[1]:.1%})"
+            for name, tally in sorted(s.by_exposure.items())
+        ]
+        typer.echo(f"  {s.question_id}@v{s.question_version} {s.tier}: {', '.join(parts)}")
 
 
 @reviews_app.command("backfill")

@@ -47,6 +47,12 @@ class Settings(BaseSettings):
         description="How long a claim lasts before the item returns to the queue.",
     )
     review_ui_enabled: bool = Field(default=True, description="Serve the reviewer page, /review.")
+    review_withhold_answers: bool = Field(
+        default=False,
+        description="Leave the model's answer out of review queue responses for human items "
+        "queued from now on, until the reviewer holding one asks to see it (POST "
+        "/v1/reviews/{id}/reveal). Their labels are then recorded as withheld or revealed.",
+    )
     reviewer_header: str | None = Field(
         default=None,
         min_length=1,
@@ -254,4 +260,5 @@ class Settings(BaseSettings):
             verify_minutes=self.review_verify_sla_minutes,
             human_minutes=self.review_human_sla_minutes,
             claim_minutes=self.review_claim_minutes,
+            withhold_human_answers=self.review_withhold_answers,
         )

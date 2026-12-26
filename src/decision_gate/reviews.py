@@ -26,6 +26,7 @@ from typing import Any, Literal
 from decision_gate.bounds import interval
 from decision_gate.db.models import DecisionRecord, OutcomeRecord, ReviewItemRecord
 from decision_gate.db.repository import (
+    UNRESOLVED,
     BacklogRow,
     ReviewNotFoundError,
     ReviewRepository,
@@ -43,6 +44,11 @@ ResolvedVia = Literal["proxy", "client", "cli"]
 for the person), ``client`` (the name the API client sent) or ``cli`` (``dgate`` run
 against the database)."""
 RESOLVED_VIA: tuple[ResolvedVia, ...] = ("proxy", "client", "cli")
+AnswerExposure = Literal["withheld", "revealed", "sent"]
+"""Whether the resolving reviewer could have seen the model's answer: ``withheld`` (the API
+never sent it to them), ``revealed`` (they asked to see it) or ``sent`` (it was in the
+responses and nobody asked, so whether it was shown was up to the client)."""
+ANSWER_EXPOSURES: tuple[AnswerExposure, ...] = ("withheld", "revealed", "sent")
 
 REVIEW_SOURCE = "review"
 """The ``source`` of outcomes that come from resolved review items."""
@@ -66,11 +72,13 @@ class InvalidResolutionError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class ReviewSla:
-    """How long each tier may wait, and how long a claim lasts before it lapses."""
+    """How long each tier may wait, how long a claim lasts before it lapses, and whether
+    new ``human`` items withhold the model's answer from the queue's responses."""
 
     verify_minutes: float = 60.0
     human_minutes: float = 240.0
     claim_minutes: float = 15.0
+    withhold_human_answers: bool = False
 
     def __post_init__(self) -> None:
         for name in ("verify_minutes", "human_minutes", "claim_minutes"):
@@ -99,6 +107,7 @@ class ReviewSla:
             created_at=created,
             due_at=self.due(decision.tier, created),
             claims=0,
+            answer_withheld=self.withhold_human_answers and decision.tier == "human",
         )
 
 
@@ -110,6 +119,18 @@ def item_state(item: ReviewItemRecord, now: datetime) -> ReviewState:
     if item.status == "claimed" and expires is not None and as_utc(expires) > now:
         return "claimed"
     return "available"
+
+
+def answer_hidden_from(item: ReviewItemRecord, viewer: str | None = None) -> bool:
+    """Whether a queue response about ``item`` must leave out the model's answer.
+
+    Only items queued with ``answer_withheld`` are, and only until they leave the queue.
+    ``viewer`` is the reviewer a response goes to when the API knows it is theirs (their
+    claim, renewal or reveal); someone who already asked to see the answer gets it again.
+    """
+    if not item.answer_withheld or item.status not in UNRESOLVED:
+        return False
+    return viewer is None or viewer not in (item.revealed_to or [])
 
 
 def is_overdue(item: ReviewItemRecord | ReviewStatRow, now: datetime) -> bool:
@@ -178,6 +199,26 @@ class ReviewService:
     ) -> tuple[ReviewItemRecord, DecisionRecord]:
         await self._repository.release(item_id, reviewer)
         return await self._with_decision(item_id)
+
+    async def reveal(
+        self, item_id: uuid.UUID, reviewer: str
+    ) -> tuple[ReviewItemRecord, DecisionRecord, bool]:
+        """Record that ``reviewer``, who holds ``item_id``, asked to see the model's answer.
+
+        Only ``human`` items hide it (``verify`` items are about confirming it), and only
+        the item's current holder can reveal it, so a reveal always belongs to a claim.
+        Revealing again is harmless. Returns ``(item, decision, first)``, where ``first``
+        is whether this reviewer had not revealed it before.
+        """
+        found = await self._repository.get(item_id)
+        if found is None:
+            raise ReviewNotFoundError(f"unknown review item {item_id}")
+        if found[0].tier != "human":
+            raise InvalidResolutionError(
+                "only human items hide the model's answer; a verify item shows it to be confirmed"
+            )
+        item, first = await self._repository.reveal(item_id, reviewer, now=self.now())
+        return item, found[1], first
 
     async def resolve(
         self,
@@ -271,6 +312,23 @@ class ReviewService:
 
 
 @dataclass(slots=True)
+class ExposureTally:
+    """Resolved items with one answer exposure, and how often they agreed with the model."""
+
+    resolved: int = 0
+    agreed: int = 0
+
+    @property
+    def agreement_rate(self) -> float:
+        return self.agreed / self.resolved
+
+    @property
+    def agreement_interval(self) -> tuple[float, float]:
+        """95% Wilson interval for the agreement rate."""
+        return interval(self.agreed, self.resolved, 0.95, "wilson")
+
+
+@dataclass(slots=True)
 class QueueStats:
     """Queue health for one question version and tier."""
 
@@ -289,6 +347,10 @@ class QueueStats:
     confirmed: int = 0
     corrected: int = 0
     agreed: int = 0
+    by_exposure: dict[str, ExposureTally] = field(default_factory=dict)
+    """Resolved items per answer exposure (items resolved before it was recorded are left
+    out). Agreement that is higher when the answer was revealed is the anchoring a hidden
+    answer is meant to prevent."""
 
     @property
     def sla_hit_rate(self) -> float | None:
@@ -340,6 +402,10 @@ def summarize(rows: Iterable[ReviewStatRow], now: datetime) -> list[QueueStats]:
             stats.confirmed += row.verdict == "confirmed"
             stats.corrected += row.verdict == "corrected"
             stats.agreed += bool(row.agreed)
+            if row.answer_exposure is not None:
+                tally = stats.by_exposure.setdefault(row.answer_exposure, ExposureTally())
+                tally.resolved += 1
+                tally.agreed += bool(row.agreed)
             continue
         if row.status == "superseded":
             stats.superseded += 1
@@ -358,10 +424,13 @@ def summarize(rows: Iterable[ReviewStatRow], now: datetime) -> list[QueueStats]:
 
 
 __all__ = [
+    "ANSWER_EXPOSURES",
     "RESOLVED_VIA",
     "REVIEW_SOURCE",
     "REVIEW_STATES",
     "REVIEW_TIERS",
+    "AnswerExposure",
+    "ExposureTally",
     "InvalidResolutionError",
     "QueueStats",
     "ReviewService",
@@ -369,6 +438,7 @@ __all__ = [
     "ReviewState",
     "ReviewTier",
     "Verdict",
+    "answer_hidden_from",
     "as_utc",
     "is_overdue",
     "item_state",

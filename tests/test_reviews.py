@@ -188,8 +188,9 @@ def test_only_verify_and_human_decisions_get_items() -> None:
 @pytest.mark.parametrize("field", ["verify_minutes", "human_minutes", "claim_minutes"])
 @pytest.mark.parametrize("value", [0.0, -1.0, float("nan"), float("inf")])
 def test_sla_minutes_must_be_positive(field: str, value: float) -> None:
+    minutes: dict[str, Any] = {field: value}
     with pytest.raises(ValueError, match=field):
-        ReviewSla(**{field: value})
+        ReviewSla(**minutes)
 
 
 def test_settings_build_the_sla() -> None:

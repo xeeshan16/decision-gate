@@ -18,6 +18,7 @@ from sqlalchemy import (
     String,
     UniqueConstraint,
     Uuid,
+    false,
     func,
     text,
 )
@@ -250,6 +251,19 @@ class ReviewItemRecord(Base):
     """How ``resolved_by`` was established: ``proxy`` (an authenticating proxy vouched for
     the person), ``client`` (the name the API client sent) or ``cli``. Null for items
     resolved before this was recorded."""
+    answer_withheld: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    """Queued while ``DGATE_REVIEW_WITHHOLD_ANSWERS`` was on (``human`` items only): until
+    the item is resolved, queue responses leave out the model's answer, except to a
+    reviewer who asked to see it."""
+    revealed_to: Mapped[list[str] | None] = mapped_column(JSONType, nullable=True)
+    """Reviewers who asked to see the model's answer while holding the item, in order."""
+    revealed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    """When the model's answer was first revealed."""
+    answer_exposure: Mapped[str | None] = mapped_column(String(16))
+    """Whether the resolving reviewer could have seen the model's answer: ``withheld`` (the
+    API never sent it to them), ``revealed`` (they asked to see it) or ``sent`` (it was in
+    the responses and nobody asked; the client decided whether to show it). Set when the
+    item is resolved; null before that, and for items resolved before this was recorded."""
 
     __table_args__ = (
         # Claiming the next item scans unresolved items by deadline.
