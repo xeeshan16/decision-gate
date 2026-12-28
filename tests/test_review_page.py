@@ -580,6 +580,21 @@ def watch_reviews(page: Page) -> list[dict[str, Any]]:
     return seen
 
 
+def received_count(page: Page, seen: list[dict[str, Any]], count: int) -> list[dict[str, Any]]:
+    """``seen`` once it holds ``count`` items.
+
+    Response events reach the test asynchronously, so the page can already show what a
+    response changed before the listener above has run for it. Waiting on the page lets
+    Playwright deliver them.
+    """
+    for _ in range(100):
+        if len(seen) >= count:
+            break
+        page.wait_for_timeout(50)
+    assert len(seen) == count, seen
+    return seen
+
+
 @needs_browser
 @pytest.mark.parametrize("site", [WITHHELD], indirect=True)
 def test_a_withheld_answer_reaches_the_page_only_when_asked_for(page: Page, site: Site) -> None:
@@ -597,7 +612,7 @@ def test_a_withheld_answer_reaches_the_page_only_when_asked_for(page: Page, site
     # The set is still offered first, and the page never had the pick to give away.
     expect(page.locator(".option.likely span")).to_have_text(["account", "shipping"])
     page.get_by_label("billing").check()
-    [claimed] = received
+    [claimed] = received_count(page, received, 1)
     assert claimed["decision"]["withheld"] is True
     assert claimed["decision"]["answer"] is None
     assert claimed["decision"]["routing_reason"] is None
@@ -607,7 +622,7 @@ def test_a_withheld_answer_reaches_the_page_only_when_asked_for(page: Page, site
     expect(page.locator("#model")).to_contain_text("shipping · 60.0% likely to be right")
     expect(page.locator("#model")).to_contain_text("Why a person: calibrated 0.612")
     expect(page.get_by_label("billing")).to_be_checked()
-    assert received[-1]["decision"]["answer"] == "shipping"
+    assert received_count(page, received, 2)[-1]["decision"]["answer"] == "shipping"
 
     page.get_by_role("button", name="Record answer").click()
     expect(page.locator("#message")).to_contain_text("The model said shipping, which was wrong.")
@@ -626,7 +641,7 @@ def test_a_blind_label_is_recorded_as_withheld(page: Page, site: Site) -> None:
     page.get_by_role("button", name="Record answer").click()
     # The resolved item carries the answer the claim withheld.
     expect(page.locator("#message")).to_contain_text("The model said Yes, which was wrong.")
-    assert [r["decision"]["withheld"] for r in received] == [True, False]
+    assert [r["decision"]["withheld"] for r in received_count(page, received, 2)] == [True, False]
     item = site.item(decision)
     assert (item["revealed_by"], item["answer_exposure"]) == ([], "withheld")
 
