@@ -204,6 +204,11 @@ class LabeledRow:
     """Decision time, so jobs can split labeled data chronologically."""
     segment: str | None = None
     """The declared segment; ``None`` when the question had none at decision time."""
+    answer_exposure: str | None = None
+    """For a label a reviewer gave, whether they could have seen the model's answer
+    (``withheld``, ``revealed`` or ``sent``; see ``ReviewItemRecord.answer_exposure``).
+    ``None`` for labels from anywhere else, and for reviews resolved before it was
+    recorded."""
 
 
 class OutcomeRepository:
@@ -307,8 +312,11 @@ class OutcomeRepository:
                 DecisionRecord.answer,
                 DecisionRecord.created_at,
                 DecisionRecord.segment,
+                ReviewItemRecord.answer_exposure,
             )
             .join(OutcomeRecord, OutcomeRecord.decision_id == DecisionRecord.id)
+            # At most one review item per decision (unique), so this adds no rows.
+            .outerjoin(ReviewItemRecord, ReviewItemRecord.decision_id == DecisionRecord.id)
             .order_by(
                 DecisionRecord.question_id,
                 DecisionRecord.question_version,
@@ -339,6 +347,7 @@ class OutcomeRepository:
                     answer=answer,
                     created_at=created_at,
                     segment=segment,
+                    answer_exposure=exposure,
                 )
                 for (
                     qid,
@@ -352,6 +361,7 @@ class OutcomeRepository:
                     answer,
                     created_at,
                     segment,
+                    exposure,
                 ) in result.all()
             ]
 

@@ -68,13 +68,16 @@ def summarize(traces: Sequence[DecisionTrace]) -> dict[str, Any]:
     tiers = Counter(t.tier for t in traces)
     segments = Counter(t.segment for t in traces)
     calibrated = [(t.calibrated, t.correct) for t in traces if t.calibrated is not None]
+    revealed = sum(1 for t in traces if t.labeled_by == "revealed")
     return {
         "decisions": n,
         "tiers": {tier: tiers.get(tier, 0) / n if n else 0.0 for tier in TIERS},
         "segments": {s: segments.get(s, 0) / n if n else 0.0 for s in SEGMENTS},
         "accuracy": sum(t.correct for t in traces) / n if n else None,
         "auto_error": auto_error(traces).as_dict(),
-        "reviewed": sum(1 for t in traces if t.labeled_by == "review"),
+        "reviewed": sum(1 for t in traces if t.labeled_by in ("review", "revealed")),
+        # Only when reviewers revealed answers, so earlier reports regenerate unchanged.
+        **({"revealed": revealed} if revealed else {}),
         "labeled": sum(1 for t in traces if t.labeled_by is not None),
         "ece_raw": _ece([(t.confidence, t.correct) for t in traces]),
         "ece_calibrated": _ece(calibrated),
@@ -205,6 +208,11 @@ def analyze(result: SimulationResult) -> dict[str, Any]:
             "drift_days": cfg.drift_days,
             "overconfidence": cfg.overconfidence,
             "reviewer_accuracy": cfg.reviewer_accuracy,
+            **(
+                {"reveal_rate": cfg.reveal_rate, "anchoring": cfg.anchoring}
+                if cfg.reveal_rate
+                else {}
+            ),
             "outcome_rate": cfg.outcome_rate,
             "outcome_delay_days": cfg.outcome_delay_days,
             "refit_every_days": cfg.refit_every_days,
@@ -317,7 +325,7 @@ def render_text(report: dict[str, Any]) -> str:
     out = [
         f"decision-gate simulation: seed {cfg['seed']}, {cfg['per_day']} decisions per day "
         f"per question, {cfg['history_days']} + {cfg['steady_days']} + {cfg['drift_days']} "
-        f"days (history + steady + drift){_promotion_rule(cfg)}",
+        f"days (history + steady + drift){_promotion_rule(cfg)}{_reviewers(cfg)}",
         "",
     ]
     for q in report["questions"]:
@@ -390,6 +398,17 @@ def _declared_rows(q: dict[str, Any]) -> list[tuple[str, str, dict[str, Any]]]:
     ]
 
 
+def _reviewers(cfg: dict[str, Any]) -> str:
+    """How often reviewers looked at the model's answer, when they did."""
+    rate = cfg.get("reveal_rate") or 0.0
+    if not rate:
+        return ""
+    return (
+        f"; reviewers reveal the model's answer on {rate:.0%} of human items and then take "
+        f"it {cfg.get('anchoring', 0.0):.0%} of the time"
+    )
+
+
 def _promotion_rule(cfg: dict[str, Any]) -> str:
     """How a refit must beat the active calibrator, when it is not the default rule."""
     margin = cfg.get("min_improvement") or 0.0
@@ -413,7 +432,8 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"reviewer accuracy {cfg['reviewer_accuracy']:.0%}, "
         f"{cfg['outcome_rate']:.0%} of auto decisions get their true outcome after "
         f"{cfg['outcome_delay_days']:g} days, refit and refresh every "
-        f"{cfg['refit_every_days']} days{_promotion_rule(cfg)}. All error rates are measured "
+        f"{cfg['refit_every_days']} days{_promotion_rule(cfg)}{_reviewers(cfg)}. All error "
+        "rates are measured "
         "against the simulation's ground truth.",
         "",
     ]

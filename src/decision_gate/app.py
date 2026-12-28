@@ -217,6 +217,11 @@ class CalibrationReportOut(BaseModel):
     segment: str | None = Field(
         description="Null unless grouped by segment; empty for decisions without one."
     )
+    exposure: str | None = Field(
+        default=None,
+        description="Null unless grouped by exposure: withheld, revealed or sent for labels "
+        "a reviewer gave (whether they could see the model's answer), empty for the rest.",
+    )
     count: int = Field(description="Labeled decisions in this group.")
     accuracy: float
     mean_confidence: float
@@ -243,6 +248,7 @@ class CalibrationReportOut(BaseModel):
             backend=report.backend,
             model_version=report.model_version,
             segment=report.segment,
+            exposure=report.exposure,
             count=m.count,
             accuracy=m.accuracy,
             mean_confidence=m.mean_confidence,
@@ -352,6 +358,12 @@ class RefitIn(BaseModel):
         description="Read only decisions at least this many hours old, so their slow labels "
         "have arrived (GET /v1/outcomes/delay suggests a value). Null: no maturity.",
     )
+    exclude_revealed: bool = Field(
+        default=False,
+        description="Leave out labels a reviewer gave after revealing the model's answer "
+        "(answer_exposure 'revealed'), which tend to agree with it. The routing policy's "
+        "revealed_labels: exclude does the same for the worker's refits.",
+    )
     promote_on: Literal["log_loss", "routing"] = Field(
         default="log_loss",
         description="'routing' also replays the question's routing policy (its auto-tier "
@@ -367,6 +379,11 @@ class RefitOut(BaseModel):
     outcome: RefitOutcome
     reason: str
     labeled: int
+    revealed_excluded: int = Field(
+        default=0,
+        description="Labels left out because the reviewer had revealed the model's answer "
+        "(exclude_revealed); labeled counts only the labels the fit read.",
+    )
     calibrator: CalibratorOut | None
 
     @classmethod
@@ -377,6 +394,7 @@ class RefitOut(BaseModel):
             outcome=result.outcome,
             reason=result.reason,
             labeled=result.labeled,
+            revealed_excluded=result.revealed_excluded,
             calibrator=CalibratorOut.from_record(result.record) if result.record else None,
         )
 
@@ -755,7 +773,8 @@ def create_app(
         """ECE, MCE, Brier, log loss and reliability bins over labeled decisions.
 
         One report per question version, split further by ``group_by=backend`` and/or
-        ``group_by=model_version``, or to split by declared segment, ``group_by=segment``.
+        ``group_by=model_version``, to split by declared segment, ``group_by=segment``,
+        and by whether the reviewer could see the model's answer, ``group_by=exposure``.
         The time window applies to the decision time.
         """
         fields = list(dict.fromkeys(group_by or []))
@@ -831,6 +850,7 @@ def create_app(
                 force=request.force,
                 label_maturity_hours=request.label_maturity_hours,
                 routing_tail=routing_tail,
+                exclude_revealed=request.exclude_revealed,
             )
         except CalibrationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc

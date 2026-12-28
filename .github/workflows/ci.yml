@@ -103,6 +103,17 @@ jobs:
             and .drift.declared._other.decisions > 0 and .drift.declared._other.auto == 0' \
             segments.json
 
+      - name: Assisted labels are left out of refits
+        run: |
+          # Reviewers reveal the model's answer on half of the human items; with
+          # revealed_labels: exclude, every refit reports the labels it left out.
+          uv run dgate simulate run -d ticket -n 100 --history-days 4 --steady-days 2 \
+            --drift-days 0 --reveal-rate 0.5 --anchoring 0.8 --exclude-revealed --quiet \
+            --json assisted.json
+          jq -e '.questions[0] | .phases.history.revealed > 0
+            and ([.events[] | select(.kind == "refit") | .evaluation.revealed_excluded > 0]
+                 | length > 0 and all)' assisted.json
+
       - name: Smoke test the API against PostgreSQL
         env:
           DGATE_DATABASE_URL: ${{ env.DGATE_TEST_DATABASE_URL }}

@@ -18,6 +18,8 @@ defaults:
   #                                # give; a clear difference overrules log loss
   # min_segment_labeled: 50  # for questions with segment_by: automate a segment only with
   #                          # this many labels of its own and no evidence it is over budget
+  # revealed_labels: exclude  # leave out labels from reviewers who revealed the model's
+  #                           # answer before deciding (they tend to agree with it)
 
 # No `default:` policy, so questions not listed below always go to a human.
 

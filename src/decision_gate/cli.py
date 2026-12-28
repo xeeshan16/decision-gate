@@ -117,6 +117,14 @@ DatabaseURL = Annotated[
     str | None,
     typer.Option("--url", help="Database URL. Defaults to DGATE_DATABASE_URL."),
 ]
+ExcludeRevealedOption = Annotated[
+    bool,
+    typer.Option(
+        "--exclude-revealed",
+        help="Leave out labels a reviewer gave after revealing the model's answer, which "
+        "tend to agree with it (a policy's revealed_labels: exclude).",
+    ),
+]
 MinImprovementOption = Annotated[
     float,
     typer.Option(
@@ -682,6 +690,8 @@ def _group_value(report: CalibrationReport, field: GroupField) -> str:
         return report.backend or ""
     if field == "model_version":
         return report.model_version or ""
+    if field == "exposure":
+        return report.exposure or "(no review)"
     return report.segment or "(none)"
 
 
@@ -725,7 +735,11 @@ def calibration_report(
     version: Annotated[int | None, typer.Option(min=1, help="Only this question version.")] = None,
     by: Annotated[
         list[str] | None,
-        typer.Option("--by", help="Also split by 'backend', 'model_version' and/or 'segment'."),
+        typer.Option(
+            "--by",
+            help="Also split by 'backend', 'model_version', 'segment' and/or 'exposure' "
+            "(whether the reviewer could see the model's answer).",
+        ),
     ] = None,
     bins: Annotated[int, typer.Option(min=1, max=100, help="Number of bins.")] = 10,
     strategy: Annotated[
@@ -1019,6 +1033,8 @@ async def _with_refit_job(database_url: str, work: Any) -> Any:
 
 def _print_refit(result: RefitResult) -> None:
     line = f"{result.question_key:<28} {result.outcome:<10} n={result.labeled:<6} {result.reason}"
+    if result.revealed_excluded:
+        line += f" ({result.revealed_excluded} labels left out: answer revealed)"
     if result.record is not None:
         line += f"  [v{result.record.version} {result.record.id}]"
     typer.echo(line)
@@ -1073,6 +1089,7 @@ def calibrators_refit(
             "--routing or DGATE_ROUTING_FILE).",
         ),
     ] = "log_loss",
+    exclude_revealed: ExcludeRevealedOption = False,
     routing: RoutingPath = None,
     questions: OptionalCatalogPath = None,
     as_json: Annotated[bool, typer.Option("--json", help="Print JSON instead.")] = False,
@@ -1116,6 +1133,7 @@ def calibrators_refit(
         "activate": activate,
         "force": force,
         "label_maturity_hours": label_maturity_hours,
+        "exclude_revealed": exclude_revealed,
         **_improvement_options(min_improvement, improvement_confidence),
     }
     tail_for: Any = None
@@ -1290,6 +1308,8 @@ def _basis_line(basis: Any) -> str:
         line += f", {basis.excluded_training} skipped (calibrator training data)"
     if basis.reused_training:
         line += f", {basis.reused_training} reused (the calibrator preserves their order)"
+    if basis.excluded_revealed:
+        line += f", {basis.excluded_revealed} left out (answer revealed to the reviewer)"
     return line
 
 
@@ -1315,6 +1335,7 @@ def thresholds_select(
     since: SinceOption = None,
     until: UntilOption = None,
     use_calibrator: CalibratorOption = True,
+    exclude_revealed: ExcludeRevealedOption = False,
     curve_points: Annotated[
         int, typer.Option("--curve", min=0, help="Curve rows to show (JSON: 10 by default).")
     ] = 0,
@@ -1341,6 +1362,7 @@ def thresholds_select(
             since=_as_utc(since),
             until=_as_utc(until),
             use_calibrator=use_calibrator,
+            exclude_revealed=exclude_revealed,
             curve_points=(curve_points or 10) if as_json else curve_points,
         )
     except ValidationError as exc:
@@ -1359,6 +1381,7 @@ def thresholds_select(
             since=request.since,
             until=request.until,
             use_calibrator=request.use_calibrator,
+            exclude_revealed=request.exclude_revealed,
         )
 
     try:
@@ -1402,6 +1425,7 @@ def conformal_fit(
     since: SinceOption = None,
     until: UntilOption = None,
     use_calibrator: CalibratorOption = True,
+    exclude_revealed: ExcludeRevealedOption = False,
     questions: OptionalCatalogPath = None,
     as_json: Annotated[bool, typer.Option("--json", help="Print JSON instead.")] = False,
     url: DatabaseURL = None,
@@ -1422,6 +1446,7 @@ def conformal_fit(
             since=_as_utc(since),
             until=_as_utc(until),
             use_calibrator=use_calibrator,
+            exclude_revealed=exclude_revealed,
         )
     except ValidationError as exc:
         typer.echo(f"error: {exc.errors()[0]['msg']}", err=True)
@@ -1437,6 +1462,7 @@ def conformal_fit(
             since=request.since,
             until=request.until,
             use_calibrator=request.use_calibrator,
+            exclude_revealed=request.exclude_revealed,
         )
 
     try:
@@ -1594,6 +1620,8 @@ def _policy_line(policy: Any) -> str:
         line += ", calibrators promoted on the routing tail"
     if policy.min_segment_labeled is not None:
         line += f", min {policy.min_segment_labeled} labeled per declared segment"
+    if policy.exclude_revealed:
+        line += ", labels given with the answer revealed left out"
     return line
 
 
@@ -2523,6 +2551,30 @@ def simulate_run(
         float, typer.Option(min=0.01, help="Model overconfidence on easy items (1 = calibrated).")
     ] = 2.0,
     reviewer_accuracy: Annotated[float, typer.Option(min=0.0, max=1.0)] = 1.0,
+    reveal_rate: Annotated[
+        float,
+        typer.Option(
+            min=0.0,
+            max=1.0,
+            help="Share of human items whose reviewer reveals the model's answer first.",
+        ),
+    ] = 0.0,
+    anchoring: Annotated[
+        float,
+        typer.Option(
+            min=0.0,
+            max=1.0,
+            help="Chance a reviewer who revealed the model's answer takes it as theirs.",
+        ),
+    ] = 0.0,
+    exclude_revealed: Annotated[
+        bool,
+        typer.Option(
+            "--exclude-revealed",
+            help="Set revealed_labels: exclude on the built-in policies (ignored with "
+            "--routing; set it in the file instead).",
+        ),
+    ] = False,
     outcome_rate: Annotated[
         float,
         typer.Option(min=0.0, max=1.0, help="Share of auto decisions whose truth arrives later."),
@@ -2585,6 +2637,8 @@ def simulate_run(
             drift_days=drift_days,
             overconfidence=overconfidence,
             reviewer_accuracy=reviewer_accuracy,
+            reveal_rate=reveal_rate,
+            anchoring=anchoring,
             outcome_rate=outcome_rate,
             outcome_delay_days=outcome_delay_days,
             refit_every_days=refit_every,
@@ -2598,7 +2652,14 @@ def simulate_run(
     except ValueError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=2) from exc
-    policies = _routing_config(routing) if routing is not None else None
+    if routing is not None:
+        policies = _routing_config(routing)
+    else:
+        from decision_gate.simulator.engine import default_routing
+
+        policies = default_routing(
+            segments=segments, revealed_labels="exclude" if exclude_revealed else None
+        )
 
     def progress(day: int, total: int) -> None:
         if not quiet:

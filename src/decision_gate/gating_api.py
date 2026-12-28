@@ -47,6 +47,11 @@ class _WindowIn(BaseModel):
         default=True,
         description="Score with the active calibrator (skipping its training decisions).",
     )
+    exclude_revealed: bool = Field(
+        default=False,
+        description="Leave out labels a reviewer gave after revealing the model's answer "
+        "(answer_exposure 'revealed'), as a policy with revealed_labels: exclude does.",
+    )
 
 
 class ThresholdSelectIn(_WindowIn):
@@ -96,6 +101,11 @@ class BasisOut(BaseModel):
         description="Calibrator training decisions kept because the calibrator preserves "
         "their order, so reusing them cannot bias the result."
     )
+    excluded_revealed: int = Field(
+        default=0,
+        description="Left out because the reviewer had revealed the model's answer "
+        "(exclude_revealed).",
+    )
     selection_count: int
     holdout_count: int
     score_source: str
@@ -110,6 +120,7 @@ class BasisOut(BaseModel):
             labeled=basis.labeled,
             excluded_training=basis.excluded_training,
             reused_training=basis.reused_training,
+            excluded_revealed=basis.excluded_revealed,
             selection_count=basis.selection_count,
             holdout_count=basis.holdout_count,
             score_source=basis.score_source,
@@ -291,6 +302,7 @@ def gating_router(catalog: QuestionCatalog, analyzer: GateAnalyzer) -> APIRouter
                 since=request.since,
                 until=request.until,
                 use_calibrator=request.use_calibrator,
+                exclude_revealed=request.exclude_revealed,
             )
         except SelectionError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -314,6 +326,7 @@ def gating_router(catalog: QuestionCatalog, analyzer: GateAnalyzer) -> APIRouter
                 since=request.since,
                 until=request.until,
                 use_calibrator=request.use_calibrator,
+                exclude_revealed=request.exclude_revealed,
             )
         except SelectionError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc

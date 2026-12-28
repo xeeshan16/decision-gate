@@ -109,11 +109,15 @@ DEFAULT_ROUTING: dict[str, Any] = {
 DEFAULT_MIN_SEGMENT_LABELED = 50
 
 
-def default_routing(*, segments: bool = False) -> RoutingConfig:
+def default_routing(*, segments: bool = False, revealed_labels: str | None = None) -> RoutingConfig:
     raw = DEFAULT_ROUTING
+    extra: dict[str, Any] = {}
     if segments:
-        gate = {"min_segment_labeled": DEFAULT_MIN_SEGMENT_LABELED}
-        raw = {**raw, "defaults": {**raw["defaults"], **gate}}
+        extra["min_segment_labeled"] = DEFAULT_MIN_SEGMENT_LABELED
+    if revealed_labels is not None:
+        extra["revealed_labels"] = revealed_labels
+    if extra:
+        raw = {**raw, "defaults": {**raw["defaults"], **extra}}
     return parse_routing(raw, source="<simulator defaults>")
 
 
@@ -127,6 +131,10 @@ class SimulationConfig:
     drift_days: int = 14
     overconfidence: float = 2.0
     reviewer_accuracy: float = 1.0
+    reveal_rate: float = 0.0
+    """Share of ``human`` items whose reviewer asks to see the model's answer first."""
+    anchoring: float = 0.0
+    """Chance that a reviewer who saw the model's answer takes it instead of deciding."""
     outcome_rate: float = 0.1
     outcome_delay_days: float = 3.0
     refit_every_days: int = 7
@@ -150,6 +158,10 @@ class SimulationConfig:
             raise ValueError("overconfidence must be positive")
         if not 0.0 <= self.reviewer_accuracy <= 1.0:
             raise ValueError("reviewer_accuracy must be within [0, 1]")
+        if not 0.0 <= self.reveal_rate <= 1.0:
+            raise ValueError("reveal_rate must be within [0, 1]")
+        if not 0.0 <= self.anchoring <= 1.0:
+            raise ValueError("anchoring must be within [0, 1]")
         if not 0.0 <= self.outcome_rate <= 1.0:
             raise ValueError("outcome_rate must be within [0, 1]")
         if self.outcome_delay_days < 0:
@@ -443,6 +455,14 @@ class Simulation:
             claimed = await reviews.claim_next(REVIEWER, question_id=question.id)
             assert claimed is not None
             review_item, _decision = claimed
+            reveals = bool(
+                tier == "human"
+                and self.config.reveal_rate
+                and rng.random() < self.config.reveal_rate
+            )
+            if reveals:
+                # The reviewer looks at the model's answer first, under their claim.
+                await reviews.reveal(review_item.id, REVIEWER)
             clock.now = moment + timedelta(
                 minutes=sla.minutes_for(tier) * float(rng.uniform(0.1, 0.9))
             )
@@ -451,8 +471,14 @@ class Simulation:
                 if rng.random() < self.config.reviewer_accuracy
                 else _wrong_answer(question, item.truth, rng)
             )
-            await reviews.resolve(review_item.id, REVIEWER, outcome=answer)
             labeled_by = "review"
+            if reveals:
+                # Having seen it, they sometimes just take it: an assisted label, which
+                # agrees with the model more than the reviewer's own answer would.
+                labeled_by = "revealed"
+                if rng.random() < self.config.anchoring:
+                    answer = record.answer
+            await reviews.resolve(review_item.id, REVIEWER, outcome=answer)
         elif rng.random() < self.config.outcome_rate:
             observed = moment + timedelta(days=self.config.outcome_delay_days)
             pending.append((observed, record.id, item.truth))
@@ -486,6 +512,7 @@ class Simulation:
                 # As the worker does: a calibrator learns only from settled labels too.
                 label_maturity_hours=policy.label_maturity_hours if policy else None,
                 routing_tail=policy.routing_tail() if policy else None,
+                exclude_revealed=policy.exclude_revealed if policy else False,
             )
             run.events.append(
                 Event(
