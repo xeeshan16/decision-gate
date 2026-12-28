@@ -1536,6 +1536,14 @@ the CLI flags). Locally (SQLite + PG 16, 2 workers, coverage on): 1,140 passed, 
 (20 browser tests without `DGATE_TEST_BROWSER`, one SQLite-only skip), 99% coverage. ruff,
 format, strict mypy and build are clean.
 
+**CI:** the first push (3d85e0f) was red on 3.13 only: the reviewer page test
+`test_a_blind_label_is_recorded_as_withheld` saw the claim's response but not the
+resolution's. The page was right; Playwright delivers response events to the test
+asynchronously, so the assertion could run before the listener did. e5f549d makes the
+three assertions on received responses wait for them; CI on it is green on 3.12 and 3.13
+(1,160 passed, 99.94% coverage) and the Compose end-to-end job, and the new simulation step
+passed.
+
 **Limits:** labels are dropped, not down-weighted. `sent` counts as blind, on the client's
 word. Shadow comparisons and the label delay report still read every label.
 
