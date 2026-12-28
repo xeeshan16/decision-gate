@@ -1476,3 +1476,68 @@ next" item.
 
 **Next:** the "What I'd do next" items are treating assisted labels differently in fits,
 and segments in shadow comparisons.
+
+## Maintenance (2026-12-28): leaving assisted labels out
+
+"Treat assisted labels differently in fits" from "What I'd do next". Since 2026-12-26 every
+review label records whether the reviewer had revealed the model's answer, but refits,
+threshold selection and drift checks still learned from those labels like any other.
+
+**What changed**
+
+- **`revealed_labels: exclude` on a routing policy** (new module `assisted_labels`).
+  Threshold selection (auto, verify, answer sets), the worker's refits and the drift
+  monitor's label checks and window re-selection leave out labels whose review was
+  `revealed`. `withheld`/`sent` reviews, verify confirmations and outcomes from other
+  sources still count. Unset or `use`: no change, and the policy fingerprint stays the same.
+- **Labeled rows carry the exposure:** `labeled_rows` left-joins the review item (one per
+  decision), so filtering and reporting need no second query.
+- **By hand:** `exclude_revealed` on `POST /v1/calibrators/refit`, `/v1/thresholds/select`
+  and `/v1/conformal/fit`, and `--exclude-revealed` on the matching CLI commands. Refits
+  report `revealed_excluded` (also in the stored `evaluation`). The option is part of a
+  refit's inputs only when set, so older fits still compare as `unchanged`. Selections report
+  `basis.excluded_revealed`, and a rule's reason says the labels were left out.
+- **`group_by=exposure`** on `GET /v1/calibration/metrics` and `--by exposure` on
+  `dgate calibration report`.
+- **Simulator:** `--reveal-rate` and `--anchoring` model reviewers who look at the model's
+  answer on a share of human items and then take it with some chance, through the real
+  reveal endpoint, and `--exclude-revealed` sets the policy. With neither, no random draw
+  changes, and the committed seed-7 report regenerates byte for byte (checked).
+- Docs: a GUIDE section with real output and the simulation table, REFERENCE rows, the
+  example routing file, README. A new CI step runs a small simulation with reveals and checks
+  that its refit left labels out.
+
+**Measured** (simulator, seeds 1, 2, 3 and 7, 200 decisions per day, reveal rate 0.5,
+anchoring 0.8, steady phase pooled over the seeds, true error from the simulation's ground
+truth). `ticket.queue` (5% budget):
+
+- blind reviewers: 70.5% automated, true auto error 382/7892 = 4.8%;
+- assisted labels counted: 43.8% automated, 303/4907 = 6.2%, above 5% on seeds 1, 3 and 7;
+- assisted labels left out: 21.7% automated, 77/2435 = 3.2%, within 5% on every seed.
+
+`refund.eligible` erred about 4.9% in all three cases; its calibrated ECE was 0.015-0.023
+with assisted labels counted and 0.006-0.009 with them left out. So the setting kept the
+budget where counting them broke it, but it halves the labels, and the gate automated a
+third as much as with blind reviewers. The GUIDE says so, and recommends keeping reviewers
+blind where possible.
+
+On the simulated ticket history, `dgate calibration report --by exposure` showed revealed
+labels 98.6% right and blind ones 89.9% at the same mean confidence (0.995), and the raw
+threshold for a 5% budget went from 0.9721 (94.1% automated) to 0.9990 (65.3%).
+
+**Checks:** `tests/test_assisted_labels.py` (34 cases; the database ones run on SQLite and
+PostgreSQL 16): the exposure on labeled rows (and none for unresolved items), the filter,
+the policy and its fingerprint, selection and conformal sets on data where assisted labels
+make middling answers look 92% right (blind: 70%), refits (counts, calibrated value,
+evaluation, the `unchanged` inputs, the skipped reason), the worker passing the policy on,
+the routing refresh, the drift monitor, the exposure report, the API, the CLI, `routing
+check`, and the simulator (reveals happen only on human items, reports, rate validation,
+the CLI flags). Locally (SQLite + PG 16, 2 workers, coverage on): 1,140 passed, 21 skipped
+(20 browser tests without `DGATE_TEST_BROWSER`, one SQLite-only skip), 99% coverage. ruff,
+format, strict mypy and build are clean.
+
+**Limits:** labels are dropped, not down-weighted. `sent` counts as blind, on the client's
+word. Shadow comparisons and the label delay report still read every label.
+
+**Next:** the "What I'd do next" items are correcting assisted labels instead of dropping
+them, and segments in shadow comparisons.

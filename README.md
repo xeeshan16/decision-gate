@@ -184,7 +184,9 @@ traffic in **shadow mode** and be compared with the primary on the same labeled 
 - A [reviewer page](docs/GUIDE.md#the-reviewer-page) at `/review` to work that queue in a
   browser. It hides the model's answer on `human` items until the reviewer asks for it, and
   every label records whether it was given [blind or with the answer in
-  view](docs/GUIDE.md#blind-and-assisted-labels); the API can withhold the answer outright.
+  view](docs/GUIDE.md#blind-and-assisted-labels); the API can withhold the answer outright,
+  and a policy can [leave assisted labels out](docs/GUIDE.md#leaving-assisted-labels-out)
+  of refits, thresholds and drift checks.
 - [Reviewer identity](docs/GUIDE.md#reviewer-identity) from an authenticating proxy's
   header (with an optional shared secret), and a record of how each label's reviewer was
   known: `proxy`, `client` or `cli`.
@@ -429,10 +431,11 @@ CI runs on every push:
 
 ## What I'd do next
 
-- **Treat assisted labels differently in fits.** Labels now say whether the reviewer had
-  seen the model's answer, but refits and threshold selection still use them all alike. An
-  option to leave `revealed` labels out, or to report a fit's quality on blind labels only,
-  is the next step.
+- **Correct assisted labels instead of dropping them.** `revealed_labels: exclude` throws
+  away about half the labels when reviewers often look, and in the simulator the gate then
+  automated a third as much. Estimating how often revealed reviewers defer to the model
+  (from their agreement against blind ones) and down-weighting their labels would keep
+  some of that evidence.
 - **Segments in shadow comparisons.** Shadow mode and routing-tail promotion still compare
   auto tiers over all traffic, not segment by segment.
 

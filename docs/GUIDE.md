@@ -21,6 +21,7 @@ statistics behind each step, see [STATISTICS.md](STATISTICS.md).
   - [Segments](#segments)
 - [Review queue](#review-queue)
   - [The reviewer page](#the-reviewer-page)
+  - [Leaving assisted labels out](#leaving-assisted-labels-out)
   - [Reviewer identity](#reviewer-identity)
 - [Drift monitoring](#drift-monitoring)
 - [Shadow mode](#shadow-mode)
@@ -675,9 +676,11 @@ Policy fields (all optional): `max_error_rate` (0.05), `confidence` (0.95), `bou
 `conformal_alpha` (unset: no answer sets), `conformal_method` (`lac`),
 `label_maturity_hours` (unset: every labeled decision counts; see
 [label delay](#label-delay)), `min_segment_labeled` (unset: segments are not gated; see
-[segments](#segments)) and `calibrator_promotion` (unset or `log_loss`: refits
+[segments](#segments)), `calibrator_promotion` (unset or `log_loss`: refits
 promote on held-out log loss; `routing`: on the auto tier this policy would give, see
-[promotion on the routing tail](#promotion-on-the-routing-tail)). `defaults` is
+[promotion on the routing tail](#promotion-on-the-routing-tail)) and `revealed_labels`
+(unset or `use`: every label counts; `exclude`: labels from reviewers who revealed the
+model's answer are left out, see [leaving assisted labels out](#leaving-assisted-labels-out)). `defaults` is
 merged into every question's policy; a `default` policy covers questions that are not
 listed (without one they always go to a human). `dgate routing check` validates a file
 against the catalog and flags policies for unknown questions. A running server caches each
@@ -984,8 +987,80 @@ it, so reviewers should reach the API only through the page or a proxy that limi
 so `withheld` is only as good as the names: someone could claim under another name to see
 an answer that person revealed. Behind the [authenticating proxy](#reviewer-identity) it is
 evidence. The CLI reads the database, so `withheld` means nothing for labels given by
-someone who can query it. Labels are recorded with their exposure but not yet treated
-differently by refits.
+someone who can query it. To keep assisted labels out of fits and thresholds, see the next
+section.
+
+### Leaving assisted labels out
+
+`revealed_labels: exclude` on a routing policy leaves `revealed` labels out of everything
+that learns from labels for that question: threshold selection (auto and verify), answer
+sets, the worker's refits (training and held-out data alike) and the drift monitor's label
+checks and window re-selection. Every other label still counts: `withheld` and `sent`
+reviews, `verify` confirmations, and outcomes from business events or Kafka. The outcome
+itself stays recorded; only fits and selections skip it. Unset (or `use`), nothing changes,
+and the policy keeps its fingerprint, so existing rules stay valid.
+
+By hand, `exclude_revealed` does the same: `POST /v1/calibrators/refit`,
+`/v1/thresholds/select` and `/v1/conformal/fit` take `"exclude_revealed": true`, and
+`dgate calibrators refit`, `dgate thresholds select` and `dgate conformal fit` take
+`--exclude-revealed`. Refits report how many labels they left out (`revealed_excluded`, also
+in the stored fit's `evaluation`), and a refit that excludes is never `unchanged` against
+one that didn't. To see whether it matters, split the calibration report by exposure:
+`GET /v1/calibration/metrics?group_by=exposure` or `dgate calibration report --by exposure`
+(`(no review)` collects labels that didn't come from a reviewer).
+
+A real run: the simulator's ticket history (21 days, every decision to a person), with
+reviewers who reveal the model's answer on half of the `human` items and then take it 80%
+of the time, kept in a SQLite file:
+
+```text
+$ dgate simulate run -d ticket --history-days 21 --steady-days 0 --drift-days 0 \
+    --reveal-rate 0.5 --anchoring 0.8 --database-url sqlite+aiosqlite:///demo.db
+$ dgate calibration report --question ticket.queue --by exposure
+question                     exposure            n    acc   conf    ECE       ECE 95%    MCE  Brier logloss
+ticket.queue@v1              revealed         2099  0.986  0.995  0.010             -  0.108  0.014   0.077
+ticket.queue@v1              sent             2101  0.899  0.995  0.096             -  0.115  0.097   0.542
+$ dgate thresholds select ticket.queue --max-error-rate 0.05 --holdout 0 --raw
+ticket.queue@v1: 4200 labeled, scores from raw; 4200 used, 0 held out
+accept score >= 0.9721: 94.1% of decisions, precision 0.9565 (3782/3954), 95% lower bound 0.9508 >= target 0.9500; the next candidate 0.9652 failed
+$ dgate thresholds select ticket.queue --max-error-rate 0.05 --holdout 0 --raw --exclude-revealed
+ticket.queue@v1: 4200 labeled, scores from raw; 2101 used, 0 held out, 2099 left out (answer revealed to the reviewer)
+accept score >= 0.9990: 65.3% of decisions, precision 0.9599 (1318/1373), 95% lower bound 0.9501 >= target 0.9500; the next candidate 0.9990 failed
+$ dgate calibrators refit ticket.queue --exclude-revealed --no-activate
+ticket.queue@v1              candidate  n=2101   temperature held-out log loss 0.2637 beats raw 0.5372, active v1 0.2765 (2099 labels left out: answer revealed)  [v2 f0912467-768e-46c2-a0d3-f372504467b2]
+```
+
+The same raw confidence (0.995 on average) is right 98.6% of the time by the assisted labels
+and 89.9% by the blind ones. Counting both, the selected threshold would automate 94.1% of
+the traffic; on blind labels only, 65.3%. The calibrator the simulation had fitted on all the
+labels (v1) scores worse on the blind held-out labels than a fit on blind labels alone.
+
+**What it does to the gate.** The full simulation (49 days, both questions), with the same
+reviewers and the example policies, seeds 1, 2, 3 and 7. True auto error is measured against
+the simulation's ground truth over the steady phase, pooled over the four seeds:
+
+| `ticket.queue` (5% budget) | automated (mean) | true auto error | seeds above 5% |
+| --- | ---: | ---: | --- |
+| blind reviewers (no reveals) | 70.5% | 382/7892 = 4.8% | 3 and 7, barely (5.2%, 5.3%) |
+| reveals and anchoring, labels counted | 43.8% | 303/4907 = 6.2% | 1, 3 and 7 (6.2%, 6.8%, 6.8%) |
+| the same, `revealed_labels: exclude` | 21.7% | 77/2435 = 3.2% | none (1.6% to 4.4%) |
+
+For `refund.eligible` (10% budget) the auto tier errs about 4.9% either way (the model's
+confident answers are right), but the calibrated ECE over the steady phase was 0.015-0.023
+with assisted labels counted, against 0.006-0.009 with them left out (0.006-0.010 for blind
+reviewers).
+
+So leaving them out kept the auto tier within its budget where counting them did not, at a
+real cost: half the history's labels are gone, and the gate automated a third as much as
+with blind reviewers (seed 1 automated 2.2%). The setting is a repair for labels already
+given in view of the answer. Keeping reviewers blind
+(`DGATE_REVIEW_WITHHOLD_ANSWERS=true`, and a page that doesn't offer "Show it" lightly)
+keeps the labels, and is the better fix where it is possible.
+
+**Limits.** `sent` labels count as blind: the API can't know what a client showed. Labels
+are left out, not down-weighted; a correction that estimates how much revealed reviewers
+defer to the model would keep some of their evidence. Shadow comparisons and the label
+delay report still read every label.
 
 ### Reviewer identity
 
@@ -1422,7 +1497,10 @@ What it shows:
 Options: `--dataset/-d` (repeatable), `--per-day`, `--history-days`, `--steady-days`,
 `--drift-days`, `--seed`, `--overconfidence`, `--reviewer-accuracy`, `--outcome-rate`,
 `--outcome-delay-days`, `--refit-every`, `--min-improvement` and `--improvement-confidence`
-(the refit promotion rule), `--segments` (declare the refund category and the ticket channel
+(the refit promotion rule), `--reveal-rate` and `--anchoring` (reviewers who look at the
+model's answer on that share of human items, and then take it with that chance; see
+[leaving assisted labels out](#leaving-assisted-labels-out)), `--exclude-revealed`
+(`revealed_labels: exclude` on the example policies), `--segments` (declare the refund category and the ticket channel
 as [segments](#segments), gate them, and report the true error of each; see the
 [seed-7 report](reports/simulation-segments-seed-7.md)), `--routing` (defaults to the example policies; a policy's
 `calibrator_promotion: routing` applies to the simulated refits),
@@ -1513,8 +1591,8 @@ pass every `--interval` seconds:
 
 1. **refit** every question version (a fit is activated only if it wins on held-out data;
    `--min-improvement` and `--improvement-confidence` make that stricter, as for
-   `dgate calibrators refit`; a routing policy's `label_maturity_hours` and
-   `calibrator_promotion` apply to the refit too);
+   `dgate calibrators refit`; a routing policy's `label_maturity_hours`,
+   `calibrator_promotion` and `revealed_labels` apply to the refit too);
 2. **refresh routing** for every routed question, so thresholds are selected on the newest
    calibrator;
 3. **check drift** for every monitored question, so a tightening lands on the rule just
