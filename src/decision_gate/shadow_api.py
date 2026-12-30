@@ -116,6 +116,10 @@ def comparison_out(c: ShadowComparison) -> dict[str, Any]:
     for side in ("primary", "candidate_report"):
         if out[side] is not None:
             out[side]["model_versions"] = list(out[side]["model_versions"])
+            if out[side]["auto"]["held_back"] is not None:
+                out[side]["auto"]["held_back"] = list(out[side]["auto"]["held_back"])
+    if out["segments"] is not None:
+        out["segments"] = list(out["segments"])
     out["reasons"] = list(c.reasons)
     return out
 
@@ -216,7 +220,9 @@ def shadow_router(
 
         Both are calibrated on the older part and scored on the newer part: accuracy with
         McNemar's exact test, and auto-tier coverage under the question's routing policy.
-        The verdict is ``promote``, ``keep`` or ``insufficient``, with the reasons.
+        For a question with segments, accuracy is also compared per segment, and a policy
+        with ``min_segment_labeled`` gates each side's auto tier by segment. The verdict is
+        ``promote``, ``keep`` or ``insufficient``, with the reasons.
         """
         target = question_or_404(question, version)
         name = candidate or (runner.candidate if runner is not None else None)

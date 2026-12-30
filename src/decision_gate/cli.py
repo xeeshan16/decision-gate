@@ -2441,6 +2441,11 @@ def _print_side(label: str, side: Any) -> None:
         f"calibrated ece {side.calibrated['ece']:.3f}  brier {side.calibrated['brier']:.3f}  "
         f"accuracy {side.calibrated['accuracy']:.3f}  auto {auto.coverage:.1%} "
         f"(threshold {threshold})  p95 {_fmt(side.latency_p95_ms, '.1f')} ms"
+        + (
+            f"  held back: {', '.join(auto.held_back) or 'none'}"
+            if auto.held_back is not None
+            else ""
+        )
     )
 
 
@@ -2524,6 +2529,12 @@ def shadow_compare(
         if result.primary is not None and result.challenger is not None:
             _print_side("primary", result.primary)
             _print_side("candidate", result.challenger)
+        for seg in result.segments or ():
+            typer.echo(
+                f"  segment {seg.segment:<12} n={seg.total:<5} accuracy primary "
+                f"{seg.primary_accuracy:.3f} candidate {seg.candidate_accuracy:.3f}  "
+                f"delta {seg.delta:+.3f}  p={seg.p_value:.3g}"
+            )
         if result.reliability is not None:
             r = result.reliability
             typer.echo(f"  candidate failures {r.failures}/{r.total} ({r.rate:.1%})")

@@ -32,10 +32,22 @@ Per-answer Brier and log loss are reported but do not decide anything: each mode
 forecasts the correctness of *its own* answer, so the two scores describe different events
 (a model that is always wrong and says so scores perfectly).
 
+For a question that declares segments, two more things happen on the held-out pairs:
+
+* **The segment gate**, when the routing policy sets ``min_segment_labeled``: each side's
+  auto tier is selected and gated the way a routing refresh would (see
+  :mod:`decision_gate.segment_gate`), so coverage counts only the segments that side's own
+  evidence lets it automate. A candidate that is better on average but over budget on one
+  kind of input loses that segment's coverage instead of hiding it.
+* **Accuracy per segment**, always: McNemar's test again, within each declared segment. A
+  segment where the candidate is significantly less accurate, at ``alpha`` divided by the
+  number of segments (Bonferroni, since one of five tests failing by chance is likely),
+  blocks promotion even when the candidate is better overall.
+
 The verdict is ``promote`` only if the candidate fails rarely enough, is not significantly
-less accurate, does not automate meaningfully less, and is either significantly more
-accurate or automates meaningfully more. Otherwise ``keep``; ``insufficient`` when there
-are too few paired labels to say.
+less accurate (overall or in any declared segment), does not automate meaningfully less,
+and is either significantly more accurate or automates meaningfully more. Otherwise
+``keep``; ``insufficient`` when there are too few paired labels to say.
 """
 
 from __future__ import annotations
@@ -50,12 +62,13 @@ from typing import Any, Literal
 import numpy as np
 
 from decision_gate.backends.base import AnyQuestion
-from decision_gate.bounds import regularized_incomplete_beta
+from decision_gate.bounds import lower_bound, regularized_incomplete_beta
 from decision_gate.calibrators import CalibrationData, CalibrationError, Method, fit_calibrator
 from decision_gate.db.repository import LabeledRow
 from decision_gate.db.shadow import PairedRow, ShadowRepository, ShadowSummary
 from decision_gate.refit import MethodChoice, calibration_data, candidate_methods, score
 from decision_gate.routing import RoutingPolicy
+from decision_gate.segment_gate import SegmentEvidence, gate_tier
 from decision_gate.thresholds import ThresholdError, select_threshold
 
 Verdict = Literal["promote", "keep", "insufficient"]
@@ -137,6 +150,10 @@ class AutoTier:
     error_rate: float | None
     error_upper_bound: float | None
     reason: str
+    segments: dict[str, SegmentEvidence] | None = None
+    """Evidence per segment, when the policy gates segments and the decisions have them."""
+    held_back: tuple[str, ...] | None = None
+    """The segments the gate does not automate (``None`` when segments are not gated)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,6 +184,20 @@ class PairedAccuracy:
 
 
 @dataclass(frozen=True, slots=True)
+class SegmentAccuracy:
+    """:class:`PairedAccuracy` within one declared segment of the held-out pairs."""
+
+    segment: str
+    total: int
+    primary_accuracy: float
+    candidate_accuracy: float
+    primary_only: int
+    candidate_only: int
+    delta: float
+    p_value: float
+
+
+@dataclass(frozen=True, slots=True)
 class Reliability:
     total: int
     failures: int
@@ -190,6 +221,8 @@ class ShadowComparison:
     challenger: SideReport | None = None
     """The candidate's report (``candidate`` is its name)."""
     policy: dict[str, Any] = field(default_factory=dict)
+    segments: tuple[SegmentAccuracy, ...] | None = None
+    """Accuracy per declared segment, when the question declares segments."""
 
     @property
     def question_key(self) -> str:
@@ -256,7 +289,14 @@ def _choose_method(choice: MethodChoice, train: CalibrationData) -> Method:
     return best[2] if best is not None else "platt"
 
 
-def _auto_tier(scores: np.ndarray, correct: np.ndarray, policy: RoutingPolicy) -> AutoTier:
+def _auto_tier(
+    scores: np.ndarray,
+    correct: np.ndarray,
+    policy: RoutingPolicy,
+    segments: Sequence[str | None] | None = None,
+) -> AutoTier:
+    if segments is not None and policy.min_segment_labeled is not None:
+        return _gated_tier(scores, correct, policy, segments, policy.min_segment_labeled)
     try:
         selection = select_threshold(
             scores,
@@ -281,6 +321,59 @@ def _auto_tier(scores: np.ndarray, correct: np.ndarray, policy: RoutingPolicy) -
     )
 
 
+def _gated_tier(
+    scores: np.ndarray,
+    correct: np.ndarray,
+    policy: RoutingPolicy,
+    segments: Sequence[str | None],
+    min_segment_labeled: int,
+) -> AutoTier:
+    """The auto tier under the segment gate: coverage counts only automated segments.
+
+    The threshold is selected on the segments with enough held-out labels; the error rate
+    and its bound are those of the decisions the gate actually automates.
+    """
+    tier = gate_tier(
+        scores,
+        correct,
+        segments,
+        min_segment_labeled=min_segment_labeled,
+        target_precision=policy.target_precision,
+        confidence=policy.confidence,
+        bound=policy.bound,
+        min_accepted=policy.min_accepted,
+    )
+    evidence = dict(tier.evidence)
+    if tier.selection is None or tier.threshold is None:
+        reason = (
+            tier.selection.reason
+            if tier.selection is not None
+            else f"no segment has {min_segment_labeled} held-out labels (min_segment_labeled)"
+        )
+        return AutoTier(None, 0.0, 0, None, None, reason, evidence, tuple(sorted(evidence)))
+    accepted = tier.accepts(scores, segments)
+    n_accepted = int(accepted.sum())
+    right = int(correct[accepted].sum())
+    held = tuple(tier.held_back())
+    reason = tier.selection.reason
+    if held:
+        reason += f"; held back: {', '.join(held)}"
+    return AutoTier(
+        threshold=tier.threshold,
+        coverage=n_accepted / len(segments),
+        accepted=n_accepted,
+        error_rate=(n_accepted - right) / n_accepted if n_accepted else None,
+        error_upper_bound=(
+            1.0 - lower_bound(right, n_accepted, policy.confidence, policy.bound)
+            if n_accepted
+            else None
+        ),
+        reason=reason,
+        segments=evidence,
+        held_back=held,
+    )
+
+
 def _side(
     name: str,
     rows: Sequence[LabeledRow],
@@ -288,6 +381,7 @@ def _side(
     n_train: int,
     method: MethodChoice,
     policy: RoutingPolicy,
+    held_segments: Sequence[str | None] | None = None,
 ) -> SideReport:
     data = calibration_data(rows)
     train, test = data.subset(slice(0, n_train)), data.subset(slice(n_train, None))
@@ -301,7 +395,7 @@ def _side(
         calibrator=calibrator.params(),
         raw=score(test.confidences, test.correct),
         calibrated=score(calibrated, test.correct),
-        auto=_auto_tier(calibrated, test.correct, policy),
+        auto=_auto_tier(calibrated, test.correct, policy, held_segments),
         latency_p50_ms=percentile(latencies, 50),
         latency_p95_ms=percentile(latencies, 95),
     )
@@ -384,6 +478,8 @@ def compare(
 
     primary_rows, challenger_rows = _side_rows(question, rows)
     held = rows[n_train:]
+    # Calibration stays pooled; segments only gate the auto tiers and split accuracy.
+    held_segments = [r.segment for r in held] if any(r.segment for r in rows) else None
     primary = _side(
         "primary",
         primary_rows,
@@ -391,6 +487,7 @@ def compare(
         n_train,
         method,
         policy,
+        held_segments,
     )
     challenger = _side(
         candidate,
@@ -399,6 +496,7 @@ def compare(
         n_train,
         method,
         policy,
+        held_segments,
     )
 
     p_ok = np.array([r.correct for r in primary_rows[n_train:]], dtype=bool)
@@ -415,8 +513,16 @@ def compare(
         interval=paired_difference_interval(primary_only, candidate_only, n_holdout, 1.0 - alpha),
         p_value=mcnemar_exact(primary_only, candidate_only),
     )
+    by_segment = _segment_accuracy(held_segments, p_ok, c_ok) if held_segments is not None else None
     verdict, reasons = _verdict(
-        accuracy, primary, challenger, reliability, alpha, min_coverage_gain, max_failure_rate
+        accuracy,
+        primary,
+        challenger,
+        reliability,
+        alpha,
+        min_coverage_gain,
+        max_failure_rate,
+        segments=by_segment,
     )
     return ShadowComparison(
         **base,
@@ -428,7 +534,34 @@ def compare(
         accuracy=accuracy,
         primary=primary,
         challenger=challenger,
+        segments=by_segment,
     )
+
+
+def _segment_accuracy(
+    segments: Sequence[str | None], p_ok: np.ndarray, c_ok: np.ndarray
+) -> tuple[SegmentAccuracy, ...]:
+    """Paired accuracy within each declared segment (decisions without one are skipped)."""
+    of = np.array([s if s is not None else "" for s in segments])
+    out: list[SegmentAccuracy] = []
+    for name in sorted({s for s in segments if s is not None}):
+        mine = of == name
+        p, c = p_ok[mine], c_ok[mine]
+        primary_only, candidate_only = int(np.sum(p & ~c)), int(np.sum(~p & c))
+        total = int(mine.sum())
+        out.append(
+            SegmentAccuracy(
+                segment=name,
+                total=total,
+                primary_accuracy=float(p.mean()),
+                candidate_accuracy=float(c.mean()),
+                primary_only=primary_only,
+                candidate_only=candidate_only,
+                delta=(candidate_only - primary_only) / total,
+                p_value=mcnemar_exact(primary_only, candidate_only),
+            )
+        )
+    return tuple(out)
 
 
 async def compare_stored(
@@ -472,6 +605,8 @@ def _verdict(
     alpha: float,
     min_gain: float,
     max_failure_rate: float,
+    *,
+    segments: Sequence[SegmentAccuracy] | None = None,
 ) -> tuple[Verdict, tuple[str, ...]]:
     blockers: list[str] = []
     gains: list[str] = []
@@ -492,11 +627,28 @@ def _verdict(
     else:
         notes.append(f"no significant accuracy difference: {delta}")
 
+    if segments:
+        # Bonferroni: with k segments, each is tested at alpha / k.
+        level = alpha / len(segments)
+        for seg in segments:
+            if seg.delta < 0 and seg.p_value < level:
+                blockers.append(
+                    f"significantly less accurate in segment '{seg.segment}': "
+                    f"{seg.delta:+.1%} accuracy over {seg.total} held-out decisions "
+                    f"(McNemar p={seg.p_value:.3g} < {level:.3g}, alpha over "
+                    f"{len(segments)} segments)"
+                )
+
     gain = challenger.auto.coverage - primary.auto.coverage
     coverage = (
         f"auto coverage {challenger.auto.coverage:.1%} vs {primary.auto.coverage:.1%} "
         f"at the error budget"
     )
+    if challenger.auto.held_back is not None and primary.auto.held_back is not None:
+        coverage += (
+            f" (segments gated; held back: candidate {_names(challenger.auto.held_back)}, "
+            f"primary {_names(primary.auto.held_back)})"
+        )
     if gain < -min_gain:
         blockers.append(f"automates less: {coverage}")
     elif gain >= min_gain and gain > 0:
@@ -511,10 +663,15 @@ def _verdict(
     return "keep", ("no meaningful improvement", *notes)
 
 
+def _names(segments: Sequence[str]) -> str:
+    return ", ".join(segments) if segments else "none"
+
+
 __all__ = [
     "AutoTier",
     "PairedAccuracy",
     "Reliability",
+    "SegmentAccuracy",
     "ShadowCompareError",
     "ShadowComparison",
     "SideReport",

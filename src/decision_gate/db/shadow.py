@@ -34,6 +34,8 @@ class PairedRow:
     candidate_probabilities: dict[str, float] | None
     candidate_latency_ms: float
     candidate_model_version: str | None
+    segment: str | None = None
+    """The decision's declared segment (``None`` when its question declared none then)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,6 +127,7 @@ class ShadowRepository:
                 shadow.probabilities,
                 shadow.latency_ms,
                 shadow.model_version,
+                DecisionRecord.segment,
             )
             .join(shadow, shadow.decision_id == DecisionRecord.id)
             .join(OutcomeRecord, OutcomeRecord.decision_id == DecisionRecord.id)
@@ -159,6 +162,7 @@ class ShadowRepository:
                     candidate_probabilities=c_probabilities,
                     candidate_latency_ms=float(c_latency),
                     candidate_model_version=c_model,
+                    segment=segment,
                 )
                 for (
                     decision_id,
@@ -174,6 +178,7 @@ class ShadowRepository:
                     c_probabilities,
                     c_latency,
                     c_model,
+                    segment,
                 ) in result.all()
             ]
 

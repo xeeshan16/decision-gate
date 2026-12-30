@@ -2,14 +2,30 @@
 
 from __future__ import annotations
 
+import json
+import uuid
 from collections.abc import Sequence
+from dataclasses import replace
+from datetime import timedelta
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
+import yaml
+from fastapi.testclient import TestClient
+from typer.testing import CliRunner
 
+from decision_gate.app import create_app
+from decision_gate.backends import FakeBackend
 from decision_gate.calibrators import CalibrationError
+from decision_gate.cli import app as cli
+from decision_gate.config import Settings
+from decision_gate.db import make_engine, make_sessionmaker
+from decision_gate.db.models import DecisionRecord, OutcomeRecord, ShadowDecisionRecord
 from decision_gate.db.repository import CalibratorRepository
+from decision_gate.db.shadow import PairedRow, ShadowRepository
+from decision_gate.questions import PredicateQuestion, QuestionCatalog
 from decision_gate.refit import RefitJob, RoutingTail, compare_on_routing_tail
 from decision_gate.routing import RoutingPolicy
 from decision_gate.segment_gate import (
@@ -18,7 +34,9 @@ from decision_gate.segment_gate import (
     gate_tier,
     in_segments,
 )
-from tests.test_refit import run, with_repos
+from decision_gate.shadow import _verdict, compare
+from tests.conftest import EXAMPLES
+from tests.test_refit import BASE, _insert, run, with_repos
 from tests.test_segments import seed
 
 # A 15% budget, and enough accepted decisions per step that a fixed-sequence test can pass.
@@ -167,6 +185,12 @@ class TestRoutingTail:
         ), segments=segments)  # fmt: skip
         assert nothing.incumbent.held_back == ()
         assert (nothing.incumbent.selected_on, nothing.incumbent.accepted) == (0, 0)
+        # No segment with enough labels: nothing to select on, so nothing is automated.
+        strict = RoutingTail(max_error_rate=0.15, min_accepted=100, min_segment_labeled=5000)
+        unlabeled = compare_on_routing_tail(scores, None, correct, strict, segments=segments)
+        assert unlabeled.candidate.threshold is None
+        assert (unlabeled.candidate.selected_on, unlabeled.candidate.held_back) == (0, ())
+        assert unlabeled.candidate.describe() == "automates nothing (selected on 0)"
 
     def test_errors_and_the_stored_rule(self) -> None:
         segments, correct, scores = hidden_corner(100)
@@ -217,3 +241,252 @@ class TestRefit:
         # Platt keeps the raw order, so both make the same decisions and log loss decides.
         assert replay["verdict"] == "tie"
         assert gated.reason.startswith("routing tail ties with")
+
+
+# --- Shadow comparisons --------------------------------------------------------------------
+
+cli_runner = CliRunner()
+
+SKILLS = {"apparel": (0.75, 0.95), "digital": (0.85, 0.55)}
+"""Per segment, how often the primary and the candidate are right: the candidate is better
+on average and much worse on digital goods."""
+
+
+def segment_pairs(n: int, *, seed: int = 3) -> list[PairedRow]:
+    """Paired rows where every fourth decision is 'digital' (see :data:`SKILLS`)."""
+    rng = np.random.default_rng(seed)
+    rows: list[PairedRow] = []
+    for i in range(n):
+        segment = "digital" if i % 4 == 0 else "apparel"
+        p_skill, c_skill = SKILLS[segment]
+        truth = bool(rng.random() < 0.5)
+        p_ok, c_ok = bool(rng.random() < p_skill), bool(rng.random() < c_skill)
+
+        def conf(ok: bool) -> float:
+            return float(np.clip(rng.beta(8, 2) if ok else rng.beta(4, 3), 0.51, 0.999))
+
+        p_conf, c_conf = conf(p_ok), conf(c_ok)
+        p_answer, c_answer = (truth if p_ok else not truth), (truth if c_ok else not truth)
+        rows.append(
+            PairedRow(
+                decision_id=uuid.uuid4(),
+                created_at=BASE + timedelta(seconds=i),
+                outcome=truth,
+                primary_answer=p_answer,
+                primary_confidence=p_conf,
+                primary_probabilities=None,
+                primary_correct=p_ok,
+                primary_latency_ms=1.0,
+                candidate_answer=c_answer,
+                candidate_confidence=c_conf,
+                candidate_probabilities=None,
+                candidate_latency_ms=1.0,
+                candidate_model_version="c-2",
+                segment=segment,
+            )
+        )
+    return rows
+
+
+SHADOW_POLICY = RoutingPolicy(max_error_rate=0.15, min_accepted=30)
+GATED_POLICY = SHADOW_POLICY.model_copy(update={"min_segment_labeled": 50})
+QUESTION = PredicateQuestion(id="refund.eligible", prompt="Eligible?")
+
+
+def pooled(rows: Sequence[PairedRow]) -> list[PairedRow]:
+    """The same rows as if the question declared no segments."""
+    return [replace(row, segment=None) for row in rows]
+
+
+class TestShadow:
+    def test_a_segment_the_candidate_is_worse_at_blocks_promotion(self) -> None:
+        rows = segment_pairs(1600)
+        blind = compare(QUESTION, "c", pooled(rows), policy=SHADOW_POLICY, method="platt")
+        assert blind.verdict == "promote", blind.reasons
+        assert blind.segments is None
+        result = compare(QUESTION, "c", rows, policy=SHADOW_POLICY, method="platt")
+        assert result.verdict == "keep"
+        assert result.reasons[0].startswith(
+            "significantly less accurate in segment 'digital': -34.5% accuracy over 200 "
+            "held-out decisions (McNemar p=4.22e-13 < 0.025, alpha over 2 segments)"
+        )
+        # Better overall all the same, and that is still reported.
+        assert any(r.startswith("significantly more accurate") for r in result.reasons)
+        assert result.segments is not None
+        by_name = {s.segment: s for s in result.segments}
+        assert set(by_name) == {"apparel", "digital"}
+        assert sum(s.total for s in result.segments) == result.holdout
+        digital = by_name["digital"]
+        assert digital.delta == pytest.approx(
+            (digital.candidate_only - digital.primary_only) / digital.total
+        )
+        assert digital.delta == pytest.approx(digital.candidate_accuracy - digital.primary_accuracy)
+        assert by_name["apparel"].delta > 0.15
+        # Without the gate the auto tiers stay pooled.
+        assert result.challenger is not None
+        assert result.challenger.auto.held_back is None
+
+    def test_each_segment_is_tested_at_alpha_over_their_number(self) -> None:
+        result = compare(QUESTION, "c", segment_pairs(1600), policy=SHADOW_POLICY, method="platt")
+        assert result.accuracy is not None
+        assert result.segments is not None
+        assert result.primary is not None
+        assert result.challenger is not None
+
+        def verdict(p_value: float) -> tuple[str, tuple[str, ...]]:
+            worse = replace(result.segments[1], p_value=p_value)  # type: ignore[index]
+            return _verdict(
+                result.accuracy,  # type: ignore[arg-type]
+                result.primary,  # type: ignore[arg-type]
+                result.challenger,  # type: ignore[arg-type]
+                None,
+                0.05,
+                0.02,
+                0.01,
+                segments=[result.segments[0], worse],  # type: ignore[index]
+            )
+
+        # Two segments: each is tested at 0.025.
+        assert verdict(0.03)[0] == "promote"
+        blocked = verdict(0.02)
+        assert blocked[0] == "keep"
+        assert "alpha over 2 segments" in blocked[1][0]
+        # A segment where the candidate is better never blocks.
+        better = replace(result.segments[0], p_value=1e-9)
+        assert _verdict(
+            result.accuracy, result.primary, result.challenger, None, 0.05, 0.02, 0.01,
+            segments=[better],
+        )[0] == "promote"  # fmt: skip
+
+    def test_the_gate_takes_the_segment_out_of_the_candidates_coverage(self) -> None:
+        rows = segment_pairs(1600)
+        plain = compare(QUESTION, "c", rows, policy=SHADOW_POLICY, method="platt")
+        result = compare(QUESTION, "c", rows, policy=GATED_POLICY, method="platt")
+        assert plain.primary is not None
+        assert plain.challenger is not None
+        assert result.primary is not None
+        assert result.challenger is not None
+        # Pooled, the candidate seems to automate more than the primary.
+        assert plain.challenger.auto.coverage > plain.primary.auto.coverage
+        mine = result.challenger.auto
+        assert mine.held_back == ("digital",)
+        assert mine.segments is not None
+        assert mine.segments["digital"].status == "over_budget"
+        assert mine.threshold == plain.challenger.auto.threshold
+        assert mine.coverage == pytest.approx(mine.accepted / result.holdout)
+        assert mine.accepted == mine.segments["apparel"].accepted
+        assert mine.error_rate == pytest.approx(mine.segments["apparel"].errors / mine.accepted)
+        assert mine.error_upper_bound is not None
+        assert mine.error_upper_bound > mine.error_rate  # type: ignore[operator]
+        assert mine.reason.endswith("; held back: digital")
+        # The primary is fine on digital goods, so the gate costs it nothing.
+        assert result.primary.auto.held_back == ()
+        assert result.primary.auto.coverage == plain.primary.auto.coverage
+        assert result.challenger.auto.coverage < result.primary.auto.coverage
+        assert any(
+            r.startswith("automates less: ")
+            and r.endswith("(segments gated; held back: candidate digital, primary none)")
+            for r in result.reasons
+        )
+
+    def test_the_gate_without_segment_labels(self) -> None:
+        rows = segment_pairs(400)
+        strict = SHADOW_POLICY.model_copy(update={"min_segment_labeled": 1000})
+        result = compare(QUESTION, "c", rows, policy=strict, method="platt")
+        assert result.challenger is not None
+        auto = result.challenger.auto
+        assert (auto.threshold, auto.coverage, auto.accepted) == (None, 0.0, 0)
+        assert auto.reason == "no segment has 1000 held-out labels (min_segment_labeled)"
+        assert auto.held_back == ("apparel", "digital")
+        # Rows without segments are not gated at all.
+        ungated = compare(QUESTION, "c", pooled(rows), policy=strict, method="platt")
+        assert ungated.challenger is not None
+        assert ungated.challenger.auto.held_back is None
+
+
+def store_pairs(database_url: str, rows: Sequence[PairedRow]) -> None:
+    """Store paired rows as decisions with segments, outcomes and replayed shadow answers."""
+    decisions: list[Any] = []
+    later: list[Any] = []
+    for row in rows:
+        decisions.append(
+            DecisionRecord(
+                id=row.decision_id, question_id="refund.eligible", question_version=1,
+                input_sha256="0" * 64, input=None, answer=row.primary_answer,
+                confidence=row.primary_confidence, probabilities=None, backend="fake",
+                model_version="m", latency_ms=row.primary_latency_ms,
+                created_at=row.created_at, segment=row.segment,
+            )
+        )  # fmt: skip
+        later.append(
+            OutcomeRecord(
+                decision_id=row.decision_id, outcome=row.outcome, correct=row.primary_correct,
+                source="test", observed_at=row.created_at,
+            )
+        )  # fmt: skip
+        later.append(
+            ShadowDecisionRecord(
+                decision_id=row.decision_id, candidate="c", mode="replay",
+                question_id="refund.eligible", question_version=1, status="ok",
+                answer=row.candidate_answer, confidence=row.candidate_confidence,
+                latency_ms=row.candidate_latency_ms, model_version="c-2",
+            )
+        )  # fmt: skip
+    run(_insert(database_url, decisions))
+    run(_insert(database_url, later))
+
+
+class TestShadowSurfaces:
+    def test_stored_segments_reach_the_comparison(
+        self, database_url: str, example_catalog: QuestionCatalog, tmp_path: Path
+    ) -> None:
+        rows = segment_pairs(1600)
+        store_pairs(database_url, rows)
+
+        async def paired() -> list[PairedRow]:
+            engine = make_engine(database_url)
+            try:
+                repository = ShadowRepository(make_sessionmaker(engine))
+                return await repository.paired_rows("refund.eligible", 1, "c")
+            finally:
+                await engine.dispose()
+
+        stored = run(paired())
+        assert [r.segment for r in stored] == [r.segment for r in rows]
+
+        routing = tmp_path / "routing.yaml"
+        routing.write_text(
+            yaml.safe_dump(
+                {"questions": {"refund.eligible": GATED_POLICY.model_dump(exclude_none=True)}}
+            )
+        )
+        base = [
+            "shadow", "compare", "refund.eligible", "--candidate", "c", "--method", "platt",
+            "-q", str(EXAMPLES / "questions.yaml"), "-r", str(routing), "--url", database_url,
+        ]  # fmt: skip
+        result = cli_runner.invoke(cli, base)
+        assert result.exit_code == 3, result.output  # keep
+        assert "  - significantly less accurate in segment 'digital'" in result.output
+        assert "held back: digital" in result.output
+        assert "held back: none" in result.output
+        assert "  segment digital      n=200" in result.output
+        report = json.loads(cli_runner.invoke(cli, [*base, "--json"]).output)
+        assert [s["segment"] for s in report["segments"]] == ["apparel", "digital"]
+        assert report["candidate_report"]["auto"]["held_back"] == ["digital"]
+        assert report["candidate_report"]["auto"]["segments"]["digital"]["status"] == (
+            "over_budget"
+        )
+
+        app = create_app(
+            Settings(database_url=database_url, routing_file=routing),
+            catalog=example_catalog,
+            backend=FakeBackend(),
+        )
+        with TestClient(app) as client:
+            body = client.get(
+                "/v1/shadow/compare",
+                params={"question": "refund.eligible", "candidate": "c", "method": "platt"},
+            ).json()
+        assert body["verdict"] == "keep"
+        assert body["segments"] == report["segments"]
+        assert body["candidate_report"]["auto"]["held_back"] == ["digital"]
