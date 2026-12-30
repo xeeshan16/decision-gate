@@ -188,6 +188,7 @@ class RoutingPolicy(BaseModel):
             min_labeled=self.min_labeled,
             min_accepted=self.min_accepted,
             require_calibrator=self.require_calibrator,
+            min_segment_labeled=self.min_segment_labeled,
         )
 
     def stored(self) -> dict[str, Any]:

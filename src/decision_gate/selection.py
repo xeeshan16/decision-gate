@@ -26,17 +26,16 @@ is no check.
 from __future__ import annotations
 
 import math
-from collections import Counter
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Literal
+from typing import Literal
 
 import numpy as np
 
 from decision_gate.assisted_labels import keep_labels
 from decision_gate.backends.base import answer_key
-from decision_gate.bounds import BoundMethod, upper_bound
+from decision_gate.bounds import BoundMethod
 from decision_gate.calibrators import (
     AnyCalibrator,
     CalibrationData,
@@ -60,6 +59,12 @@ from decision_gate.db.models import CalibratorRecord
 from decision_gate.db.repository import CalibratorRepository, LabeledRow, OutcomeRepository
 from decision_gate.questions import ChoiceQuestion, PredicateQuestion, ScoreQuestion
 from decision_gate.refit import calibration_data
+from decision_gate.segment_gate import (
+    NO_SEGMENT,
+    SegmentEvidence,
+    eligible_segments,
+    segment_evidence,
+)
 from decision_gate.thresholds import (
     DEFAULT_CONFIDENCE,
     DEFAULT_MIN_ACCEPTED,
@@ -73,67 +78,6 @@ from decision_gate.thresholds import (
 
 AnyQuestion = PredicateQuestion | ChoiceQuestion | ScoreQuestion
 DEFAULT_SELECTION_HOLDOUT = 0.3
-NO_SEGMENT = "_none"
-"""Key for decisions stored without a segment (made before the question declared any)."""
-
-SegmentStatus = Literal["auto", "few_labels", "over_budget"]
-
-
-@dataclass(frozen=True, slots=True)
-class SegmentEvidence:
-    """What the labeled decisions say about automating one segment.
-
-    ``accepted`` and ``errors`` count its decisions at or above the selected threshold.
-    """
-
-    labeled: int
-    accepted: int
-    errors: int
-    status: SegmentStatus
-
-    def as_dict(self) -> dict[str, Any]:
-        return {
-            "labeled": self.labeled,
-            "accepted": self.accepted,
-            "errors": self.errors,
-            "status": self.status,
-        }
-
-
-def segment_evidence(
-    segments: Sequence[str | None],
-    correct: np.ndarray,
-    accepted: np.ndarray,
-    *,
-    min_labeled: int,
-    target_precision: float,
-    confidence: float,
-    bound: BoundMethod,
-) -> dict[str, SegmentEvidence]:
-    """Per segment: may it be automated with the threshold that ``accepted`` came from?
-
-    * ``few_labels``: fewer than ``min_labeled`` labeled decisions. Decisions without a
-      segment are always here: nobody knows which kind of input they were.
-    * ``over_budget``: enough labels, and at ``confidence`` the segment's accepted
-      decisions are wrong more often than the budget allows. The threshold meets the
-      budget over all segments together, which can hide one that does not.
-    * ``auto``: neither. This is the absence of evidence against the segment, not a
-      guarantee for it.
-    """
-    of = np.array([s if s is not None else NO_SEGMENT for s in segments])
-    out: dict[str, SegmentEvidence] = {}
-    for name in sorted(set(of.tolist())):
-        mine = of == name
-        labeled = int(mine.sum())
-        above = int((mine & accepted).sum())
-        right = int(correct[mine & accepted].sum())
-        status: SegmentStatus = "auto"
-        if name == NO_SEGMENT or labeled < min_labeled:
-            status = "few_labels"
-        elif above and upper_bound(right, above, confidence, bound) < target_precision:
-            status = "over_budget"
-        out[name] = SegmentEvidence(labeled, above, above - right, status)
-    return out
 
 
 class SelectionError(ValueError):
@@ -331,8 +275,7 @@ class GateAnalyzer:
         )
         every_row = rows
         if min_segment_labeled is not None:
-            counts = Counter(r.segment for r in rows if r.segment is not None)
-            only_segments = [s for s, n in counts.items() if n >= min_segment_labeled]
+            only_segments = eligible_segments([r.segment for r in rows], min_segment_labeled)
         if only_segments is not None:
             rows = [r for r in rows if r.segment in only_segments]
         left_out = len(every_row) - len(rows)

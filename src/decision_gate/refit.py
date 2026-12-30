@@ -63,6 +63,13 @@ zero. Otherwise (inconclusive, or a tie: two strictly increasing calibrators alw
 the same auto decisions) the log-loss rule above decides. Without an active calibrator
 the incumbent is the raw scores, or, when the policy requires a calibrator, a tier that
 automates nothing.
+
+When the policy gates segments (``min_segment_labeled``) and the decisions have them, the
+replay gates them too: each side selects only on segments with enough labels in its own
+selection window, and automates a measured decision only if that window's evidence lets
+its segment be automated, exactly as a routing refresh would decide. A calibrator that
+pushes one segment's errors over the threshold then pays for it with that segment's
+coverage instead of hiding it in the pooled tier.
 """
 
 from __future__ import annotations
@@ -99,6 +106,7 @@ from decision_gate.db.models import CalibratorRecord
 from decision_gate.db.repository import CalibratorRepository, LabeledRow, OutcomeRepository
 from decision_gate.label_delay import earlier, maturity_cutoff
 from decision_gate.metrics import calibration_metrics, log_losses
+from decision_gate.segment_gate import gate_tier
 from decision_gate.thresholds import DEFAULT_CONFIDENCE, DEFAULT_MIN_ACCEPTED, select_threshold
 
 MethodChoice = Literal["auto", "platt", "isotonic", "temperature", "segmented"]
@@ -382,6 +390,10 @@ class RoutingTail:
     min_labeled: int = 1
     min_accepted: int = DEFAULT_MIN_ACCEPTED
     require_calibrator: bool = True
+    min_segment_labeled: int | None = None
+    """The policy's segment gate: when set, and the decisions have segments, each side
+    automates a decision only if its segment is automated (see
+    :mod:`decision_gate.segment_gate`)."""
 
     def __post_init__(self) -> None:
         if not 0.0 < self.max_error_rate < 1.0:
@@ -394,9 +406,11 @@ class RoutingTail:
             )
         if self.min_labeled < 1 or self.min_accepted < 1:
             raise CalibrationError("the routing tail's min_labeled and min_accepted must be >= 1")
+        if self.min_segment_labeled is not None and self.min_segment_labeled < 1:
+            raise CalibrationError("the routing tail's min_segment_labeled must be >= 1")
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "max_error_rate": self.max_error_rate,
             "confidence": self.confidence,
             "bound": self.bound,
@@ -404,6 +418,11 @@ class RoutingTail:
             "min_accepted": self.min_accepted,
             "require_calibrator": self.require_calibrator,
         }
+        if self.min_segment_labeled is not None:
+            # Only when set: a refit's inputs hold this, and fits stored before the gate
+            # reached the tail must still compare as unchanged.
+            out["min_segment_labeled"] = self.min_segment_labeled
+        return out
 
 
 TailVerdict = Literal["better", "worse", "inconclusive", "tie"]
@@ -422,6 +441,9 @@ class TailSide:
     accepted: int
     errors: int
     max_error_rate: float
+    held_back: tuple[str, ...] | None = None
+    """Under the segment gate, the segments with evidence that it does not automate
+    (``None`` when segments are not gated)."""
 
     @property
     def coverage(self) -> float:
@@ -448,16 +470,20 @@ class TailSide:
             "coverage": self.coverage,
             "error_rate": self.error_rate,
             "net_coverage": self.net_coverage,
+            **({"held_back": list(self.held_back)} if self.held_back is not None else {}),
         }
 
     def describe(self) -> str:
         if self.threshold is None:
             return f"automates nothing (selected on {self.selected_on})"
         rate = "-" if self.error_rate is None else f"{self.error_rate:.1%}"
-        return (
+        text = (
             f"auto >= {self.threshold:.4f}: {self.coverage:.1%} automated, {rate} wrong "
             f"({self.errors}/{self.accepted})"
         )
+        if self.held_back:
+            text += f", held back: {', '.join(self.held_back)}"
+        return text
 
 
 @dataclass(frozen=True, slots=True)
@@ -552,30 +578,54 @@ def _tail_side(
     first: int,
     check_start: int,
     rule: RoutingTail,
+    segments: Sequence[str | None] | None = None,
 ) -> tuple[TailSide, np.ndarray]:
     """Select on ``[first, check_start)`` as routing would, measure on ``[check_start, n)``.
 
     ``scores=None`` is a tier that automates nothing (no calibrator, when the policy
-    requires one). Returns the side and the per-decision values it is worth on the
-    measured decisions (see the module docstring).
+    requires one). With ``segments`` (each decision's segment) the rule's segment gate
+    applies: selection reads only segments with enough labels in the window, and the tier
+    automates only the segments the window's evidence allows (see
+    :func:`decision_gate.segment_gate.gate_tier`). Returns the side and the per-decision
+    values it is worth on the measured decisions (see the module docstring).
     """
     first = min(first, check_start)
     threshold: float | None = None
-    selected_on = 0 if scores is None else check_start - first
-    if scores is not None and selected_on >= rule.min_labeled:
-        threshold = select_threshold(
-            scores[first:check_start],
-            correct[first:check_start],
-            target_precision=1.0 - rule.max_error_rate,
-            confidence=rule.confidence,
-            bound=rule.bound,
-            min_accepted=rule.min_accepted,
-        ).threshold
+    held_back: tuple[str, ...] | None = None
     check_correct = correct[check_start:]
-    if scores is None or threshold is None:
-        accepted = np.zeros(check_correct.shape, dtype=bool)
+    accepted = np.zeros(check_correct.shape, dtype=bool)
+    if segments is not None and rule.min_segment_labeled is not None:
+        held_back = ()
+        selected_on = 0
+        if scores is not None:
+            tier = gate_tier(
+                scores[first:check_start],
+                correct[first:check_start],
+                segments[first:check_start],
+                min_segment_labeled=rule.min_segment_labeled,
+                target_precision=1.0 - rule.max_error_rate,
+                confidence=rule.confidence,
+                bound=rule.bound,
+                min_accepted=rule.min_accepted,
+                min_labeled=rule.min_labeled,
+            )
+            threshold, selected_on = tier.threshold, tier.selected_on
+            accepted = tier.accepts(scores[check_start:], segments[check_start:])
+            if threshold is not None:
+                held_back = tuple(tier.held_back())
     else:
-        accepted = scores[check_start:] >= threshold
+        selected_on = 0 if scores is None else check_start - first
+        if scores is not None and selected_on >= rule.min_labeled:
+            threshold = select_threshold(
+                scores[first:check_start],
+                correct[first:check_start],
+                target_precision=1.0 - rule.max_error_rate,
+                confidence=rule.confidence,
+                bound=rule.bound,
+                min_accepted=rule.min_accepted,
+            ).threshold
+        if scores is not None and threshold is not None:
+            accepted = scores[check_start:] >= threshold
     wrong = accepted & (check_correct == 0.0)
     values = accepted.astype(np.float64) - wrong.astype(np.float64) / rule.max_error_rate
     side = TailSide(
@@ -585,6 +635,7 @@ def _tail_side(
         accepted=int(accepted.sum()),
         errors=int(wrong.sum()),
         max_error_rate=rule.max_error_rate,
+        held_back=held_back,
     )
     return side, values
 
@@ -598,6 +649,7 @@ def compare_on_routing_tail(
     check_start: int | None = None,
     candidate_from: int = 0,
     incumbent_from: int = 0,
+    segments: Sequence[str | None] | None = None,
 ) -> TailComparison:
     """Replay the routing policy's threshold selection for both sets of probabilities.
 
@@ -610,6 +662,11 @@ def compare_on_routing_tail(
     decisions than an incumbent fitted long ago, and the replay prices that in.
     ``incumbent=None`` is an incumbent that automates nothing.
 
+    ``segments`` gives each decision's segment. When the rule has a segment gate
+    (``min_segment_labeled``), both sides then automate only the segments their own
+    selection window allows, as routing would; without it, or without segments, the
+    gate does not apply.
+
     The verdict, at the rule's confidence: ``tie`` when both tiers make the same
     decisions (or their net coverages are equal), ``better`` when the one-sided lower
     bound of the paired gain is above zero, ``worse`` when the upper bound is below zero,
@@ -620,9 +677,18 @@ def compare_on_routing_tail(
         check_start = y.size - y.size // 2
     if not 0 <= check_start <= y.size or candidate_from < 0 or incumbent_from < 0:
         raise CalibrationError("check_start and the selection starts must lie within the data")
-    cand_side, cand_values = _tail_side(np.asarray(candidate), y, candidate_from, check_start, rule)
+    if segments is not None and len(segments) != y.size:
+        raise CalibrationError("segments must be given for every decision, or not at all")
+    cand_side, cand_values = _tail_side(
+        np.asarray(candidate), y, candidate_from, check_start, rule, segments
+    )
     inc_side, inc_values = _tail_side(
-        None if incumbent is None else np.asarray(incumbent), y, incumbent_from, check_start, rule
+        None if incumbent is None else np.asarray(incumbent),
+        y,
+        incumbent_from,
+        check_start,
+        rule,
+        segments,
     )
     diffs = cand_values - inc_values
     n = int(diffs.size)
@@ -915,6 +981,7 @@ class RefitJob:
                 check_start=n_train + (n_holdout - n_holdout // 2),
                 candidate_from=0 if keeps_order(fitted[best], data) else n_train,
                 incumbent_from=incumbent_from,
+                segments=data.segments,
             )
 
         beats_raw = _better(scores[best], raw)
