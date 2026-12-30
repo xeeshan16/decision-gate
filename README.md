@@ -192,7 +192,8 @@ traffic in **shadow mode** and be compared with the primary on the same labeled 
   known: `proxy`, `client` or `cli`.
 - Drift monitoring with automatic tightening or suspension and signed webhook alerts.
 - Shadow mode, live or replayed over stored decisions, with a promote / keep /
-  insufficient verdict.
+  insufficient verdict that also compares accuracy per segment and applies the segment
+  gate to both sides.
 - Simulator with known ground truth, segment-dependent miscalibration and injected drift.
 - Prometheus `/metrics`, OpenTelemetry traces, a circuit breaker and per-caller rate
   limits.
@@ -363,6 +364,7 @@ src/decision_gate/
   bounds.py, thresholds.py, selection.py   precision bounds and threshold selection
   conformal.py          split-conformal answer sets
   routing.py            tiers, rules, staleness
+  segment_gate.py       which declared segments a threshold may automate
   reviews.py            review queue
   review_ui/            the reviewer page (static HTML, CSS and JavaScript, no build step)
   drift.py, drift_monitor.py, alerts.py    drift signals, actions, webhooks
@@ -436,8 +438,6 @@ CI runs on every push:
   automated a third as much. Estimating how often revealed reviewers defer to the model
   (from their agreement against blind ones) and down-weighting their labels would keep
   some of that evidence.
-- **Segments in shadow comparisons.** Shadow mode and routing-tail promotion still compare
-  auto tiers over all traffic, not segment by segment.
 
 ## License
 

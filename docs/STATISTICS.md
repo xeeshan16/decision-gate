@@ -273,6 +273,16 @@ The verdict is `promote` only if the candidate is not significantly less accurat
 automate meaningfully less, and is significantly more accurate or automates meaningfully
 more; `keep` otherwise; `insufficient` with too few paired labels.
 
+**Per segment.** For a question with segments, McNemar's test also runs within each of the
+`k` declared segments, each at `alpha / k`. Bonferroni keeps the chance that *any* segment
+blocks a candidate that is truly as good everywhere at most `alpha`, whatever the
+dependence between segments, at the cost of power in small segments: 200 held-out pairs
+with 30 discordant ones can detect a large regression, not a few points. A segment that
+does not block is not shown to be as good, only not shown to be worse. With the policy's
+segment gate (section 10), each side's auto tier is also selected and gated on the held-out
+half as a routing refresh would gate it; as for the pooled tiers, selecting and measuring
+on the same half flatters both sides equally.
+
 ## 8. What the simulator shows
 
 `dgate simulate run` drives the real service, review queue, refit job, routing refresh and

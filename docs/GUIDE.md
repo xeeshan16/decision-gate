@@ -407,6 +407,16 @@ policy has `require_calibrator: true` (the default), with a tier that automates 
 Every such fit stores the replay in `evaluation.routing_tail` (each side's threshold, how
 many decisions it was selected on, coverage, errors and net coverage, and the bounds).
 
+When the policy also gates [segments](#segments) (`min_segment_labeled`) and the decisions
+have them, the replay gates them the way the next routing refresh would: each side selects
+only on segments with enough labels in its own selection window, and a measured decision
+counts as automated only if that window's evidence lets its segment be automated. Each side
+lists the segments it held back (`held_back`), and the reason says so (`..., held back:
+free`). Without the gate a calibrator could be credited or blamed for decisions in a
+segment the router would send to `verify` anyway. Decisions without a segment are never
+automated by a gated replay; run `dgate segments backfill` first on a question that
+declared segments late.
+
 On 3,000 labeled `ticket.queue` decisions from the overconfident fake, with a 20% budget
 (`max_error_rate: 0.20` for `ticket.queue` in `loose.yaml`), isotonic regression loses on
 log loss but gives the clearly better auto tier: the active temperature scaler's
@@ -762,7 +772,9 @@ Things to know before turning the gate on:
 - Drift checks that read labels (outcome mix, ECE, auto error) look only at the automated
   segments while the gate is on, because a held-back segment is labeled in full and the auto
   tier is only sampled. The score PSI still covers all traffic.
-- Shadow comparisons and promotion on the routing tail do not use segments.
+- [Promotion on the routing tail](#promotion-on-the-routing-tail) replays the gate, and
+  [shadow comparisons](#shadow-mode) gate each side's auto tier and compare accuracy per
+  segment.
 
 ## Review queue
 
@@ -1327,10 +1339,25 @@ newer half is scored:
   Per-answer Brier is not a verdict input: each model forecasts the correctness of its own
   answer, which are different events.
 
+For a question with [segments](#segments) (the decisions' stored segments are used, so it
+works with `DGATE_STORE_INPUTS=false` too), two more checks run on the held-out half:
+
+- **Accuracy per segment**, always: McNemar's test within each declared segment, each at
+  `alpha` divided by the number of segments (Bonferroni: with five segments, one of them
+  failing a 5% test by chance is likely). A segment where the candidate is significantly
+  less accurate blocks promotion, however much better it is overall.
+- **The segment gate**, when the routing policy sets `min_segment_labeled`: each side's
+  threshold is selected on the segments with at least that many held-out labels, and its
+  coverage counts only the segments its own evidence lets it automate, as a routing refresh
+  would. The error rate and its bound are those of the decisions the gate automates.
+
+Calibration stays pooled on both sides (no per-segment corrections), so the comparison
+judges the models, not the `segmented` calibrator.
+
 The verdict is `promote` only if the candidate's failure rate is within
-`max_failure_rate` (1%), it is not significantly less accurate, it does not automate more
-than `min_coverage_gain` (2 points) less, and it is either significantly more accurate or
-automates at least that much more. Otherwise `keep`, with the reasons; `insufficient`
+`max_failure_rate` (1%), it is not significantly less accurate (overall or in any declared
+segment), it does not automate more than `min_coverage_gain` (2 points) less, and it is
+either significantly more accurate or automates at least that much more. Otherwise `keep`, with the reasons; `insufficient`
 below `min_paired` (200) labeled pairs. `dgate shadow compare` exits 0, 3 or 4 for those, so
 a pipeline can gate a rollout on it. Promotion itself is a configuration change
 (`DGATE_BACKEND`); refit the calibrator and refresh routing right after it.
@@ -1391,6 +1418,41 @@ refund.eligible@v1 primary vs fake-loud: KEEP (3000 paired: 1500 train, 1500 hel
 Its raw calibration is much worse (ECE 0.159), but calibration removes the difference and
 it automates exactly as much, so it is kept: there is nothing to gain from switching, and
 a raw-calibration comparison would have called it worse when it is not.
+
+**Segments, real run** (PostgreSQL 16, synthetic pairs from
+[tests/test_segment_gate.py](../tests/test_segment_gate.py)): 1,600 labeled refund
+decisions with stored segments, every fourth one `digital`. The primary is right 75% of
+the time on `apparel` and 85% on `digital`; the candidate 95% and 55%. The policy has a
+15% budget and `min_accepted: 30`, without and then with `min_segment_labeled: 50`:
+
+```console
+$ dgate shadow compare refund.eligible --candidate c --method platt -r pooled.yaml
+refund.eligible@v1 primary vs c: KEEP (1600 paired: 800 train, 800 held out)
+  - significantly less accurate in segment 'digital': -34.5% accuracy over 200 held-out decisions (McNemar p=4.22e-13 < 0.025, alpha over 2 segments)
+  - significantly more accurate: +6.9% accuracy (McNemar p=0.000798)
+  - automates more: auto coverage 91.9% vs 85.0% at the error budget
+  accuracy delta +0.069 [+0.029, +0.108]  primary-only 103, candidate-only 158, p=0.000798
+  primary    platt        raw ece 0.112  calibrated ece 0.037  brier 0.107  accuracy 0.779  auto 85.0% (threshold 0.438)  p95 1.0 ms
+  candidate  platt        raw ece 0.101  calibrated ece 0.025  brier 0.091  accuracy 0.848  auto 91.9% (threshold 0.469)  p95 1.0 ms
+  segment apparel      n=600   accuracy primary 0.752 candidate 0.958  delta +0.207  p=2.41e-24
+  segment digital      n=200   accuracy primary 0.860 candidate 0.515  delta -0.345  p=4.22e-13
+  candidate failures 0/1600 (0.0%)
+$ dgate shadow compare refund.eligible --candidate c --method platt -r gated.yaml
+refund.eligible@v1 primary vs c: KEEP (1600 paired: 800 train, 800 held out)
+  - significantly less accurate in segment 'digital': -34.5% accuracy over 200 held-out decisions (McNemar p=4.22e-13 < 0.025, alpha over 2 segments)
+  - automates less: auto coverage 72.1% vs 85.0% at the error budget (segments gated; held back: candidate digital, primary none)
+  - significantly more accurate: +6.9% accuracy (McNemar p=0.000798)
+  ...
+  primary    platt        raw ece 0.112  calibrated ece 0.037  brier 0.107  accuracy 0.779  auto 85.0% (threshold 0.438)  p95 1.0 ms  held back: none
+  candidate  platt        raw ece 0.101  calibrated ece 0.025  brier 0.091  accuracy 0.848  auto 72.1% (threshold 0.469)  p95 1.0 ms  held back: digital
+  ...
+```
+
+Pooled, the candidate is 6.9 points more accurate and seems to automate 7 points more, so
+the same rows without their segments are a `promote` (the test checks this). Per segment it
+is 34.5 points worse on digital goods, which blocks it. With the gate, the candidate's
+digital decisions are over budget (60 of 158 above its threshold wrong), so routing would
+verify them, and it automates 12.9 points *less* than the primary.
 
 ## Simulator
 

@@ -1549,3 +1549,72 @@ word. Shadow comparisons and the label delay report still read every label.
 
 **Next:** the "What I'd do next" items are correcting assisted labels instead of dropping
 them, and segments in shadow comparisons.
+
+## Maintenance (2026-12-30): segments in shadow comparisons and the routing tail
+
+"Segments in shadow comparisons" from "What I'd do next". Since 2026-12-18 a policy with
+`min_segment_labeled` automates a decision only if its segment is automated, but the two
+places that judge a change before it reaches routing still looked at pooled traffic:
+promotion on the routing tail replayed a pooled auto tier, and shadow comparisons scored
+pooled accuracy and pooled coverage. A candidate model better on average and much worse on
+one kind of input could be promoted.
+
+**What changed**
+
+- **`segment_gate` module.** The gate's pieces (eligible segments, per-segment evidence,
+  which segments a threshold may automate) moved out of `selection` into one module that
+  routing refreshes, the routing-tail replay and shadow comparisons share. `gate_tier` runs
+  the whole gate on arrays. `selection` re-exports the old names.
+- **Routing tail.** `RoutingTail` takes the policy's `min_segment_labeled`
+  (`RoutingPolicy.auto_tail()` passes it). When it is set and the decisions have segments,
+  each side selects only on segments with enough labels in its own selection window and
+  automates a measured decision only if that window's evidence allows its segment. Each
+  side reports `held_back`, and `describe()` appends it. The rule's stored form includes
+  the gate only when it is set, so fits made without it still compare as `unchanged`; a
+  policy that already gated segments and promotes on routing refits once, because its
+  rule now says more.
+- **Shadow comparisons.** `PairedRow` carries the decision's stored segment. For a question
+  with segments:
+  - accuracy is also compared within each declared segment (McNemar, each at
+    `alpha / k` for `k` segments), and a segment where the candidate is significantly worse
+    blocks promotion;
+  - with `min_segment_labeled`, each side's auto tier is selected and gated on the held-out
+    half as a routing refresh would. Coverage, error rate and its bound count only the
+    decisions the gate automates; the reason and the coverage line name the held-back
+    segments.
+  Calibration stays pooled on both sides. Questions without segments compare exactly as
+  before.
+- **Surfaces.** `dgate shadow compare` prints `held back: ...` per side and one line per
+  segment; `--json` and `GET /v1/shadow/compare` return `segments` and each side's
+  `auto.segments` / `auto.held_back`.
+- Docs: GUIDE (routing tail, segments, shadow mode with a real run), STATISTICS section 7,
+  REFERENCE, README.
+
+**Measured** (PostgreSQL 16, `dgate shadow compare` over 1,600 stored synthetic pairs, every
+fourth decision `digital`; primary right 75% on `apparel` and 85% on `digital`, candidate
+95% and 55%; 15% budget, Platt on both sides): pooled, the candidate is +6.9% accuracy
+(p=0.0008) and automates 91.9% against 85.0%, and the same rows without segments get
+`promote`. Per segment it is -34.5% on `digital` (200 held-out pairs, p=4.2e-13 against
+0.025), so the verdict is `keep`. With `min_segment_labeled: 50` its digital decisions are
+over budget (60 of 158 above its threshold wrong), it holds them back and automates 72.1%,
+less than the primary, which holds nothing back.
+
+**Checks:** `tests/test_segment_gate.py` (17 cases; the database ones run on SQLite and
+PostgreSQL 16): `gate_tier` (an over-budget segment held back, few-label segments left out
+of selection, decisions without a segment never automated, too few labels to select), the
+gated replay against hand counts, each side gated on its own evidence (a calibrator that
+ranks a segment's errors low keeps it automated, one that does not loses it), no segments
+or no eligible segment, the stored rule, the policy, a refit through the database that
+records `held_back` on both sides, the per-segment blocker and its Bonferroni level, the
+gated shadow tiers, and the CLI, JSON and API against stored decisions.
+Locally (SQLite + PG 16, 2 workers, coverage on): 1,157 passed, 22 skipped (20 browser tests
+without `DGATE_TEST_BROWSER`, two SQLite-only skips), 99% coverage. ruff, format, strict mypy
+and build are clean.
+
+**Limits:** shadow comparisons calibrate each side pooled, not with per-segment
+corrections. The per-segment test has little power in small segments (Bonferroni), so a
+segment that does not block is not shown to be as good. A gated replay never automates
+decisions without a segment.
+
+**Next:** the remaining "What I'd do next" item is correcting assisted labels instead of
+dropping them.

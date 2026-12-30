@@ -42,7 +42,7 @@ The HTTP endpoints, every configuration variable and the question catalog format
 | `GET /v1/shadow/status` | The configured candidate, its in-process counters (submitted, skipped, dropped, completed, failed) and stored answer counts per question version and candidate (`?question=`) |
 | `GET /v1/shadow/decisions/{id}` | Every candidate's answer to one decision |
 | `POST /v1/shadow/replay` | Run the configured candidate over stored decisions it has not answered (`{"question", "limit"?, "labeled_only"?}`). `409` when shadow mode is not configured |
-| `GET /v1/shadow/compare` | Paired comparison and verdict for one question (`?question=`, `?candidate=`, `?mode=live\|replay`, `?since=`, `?until=`, `?holdout=`, `?method=`, `?min_paired=`, `?alpha=`, `?min_coverage_gain=`, `?max_failure_rate=`). `422` for invalid options |
+| `GET /v1/shadow/compare` | Paired comparison and verdict for one question (`?question=`, `?candidate=`, `?mode=live\|replay`, `?since=`, `?until=`, `?holdout=`, `?method=`, `?min_paired=`, `?alpha=`, `?min_coverage_gain=`, `?max_failure_rate=`). With segments, `segments` has accuracy per declared segment, and under `min_segment_labeled` each side's `auto` has `segments` (evidence) and `held_back`. `422` for invalid options |
 
 ## Configuration
 
