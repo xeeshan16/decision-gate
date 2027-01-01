@@ -1618,3 +1618,76 @@ decisions without a segment.
 
 **Next:** the remaining "What I'd do next" item is correcting assisted labels instead of
 dropping them.
+
+## Maintenance (2027-01-01): correcting assisted labels for deference
+
+"Correct assisted labels instead of dropping them" from "What I'd do next". Since
+2026-12-28 `revealed_labels: exclude` drops every label a reviewer gave after revealing the
+model's answer. That keeps the budget, but it also throws away the disagreements, which are
+real evidence, and the blind-looking share of the agreements. In the simulator the gate then
+automated `ticket.queue` a third as much as with blind reviewers.
+
+**What changed**
+
+- **`revealed_labels: correct`** (module `assisted_labels`). It assumes a reviewer who revealed
+  the answer defers to it with probability `d` and otherwise answers as a blind one would. It
+  keeps every assisted disagreement, and keeps each assisted agreement with probability
+  `(1 - d)(1 - e) / (d + (1 - d)(1 - e))`, where `e` is the blind error rate at that
+  confidence (an isotonic fit on raw confidence over every label that isn't assisted). What
+  is kept is distributed like blind labels. `d = 1 - O / X` compares the observed
+  disagreements with those the blind fit predicts on the same decisions. The correction uses
+  a one-sided 95% upper bound on `d` (Clopper-Pearson on `O`), so with little evidence it
+  keeps little. With no disagreements it keeps nothing, and with fewer than 50 other labels
+  it leaves every assisted label out.
+- **Stable sampling.** `LabeledRow` now carries the decision id. Kept agreements are chosen by
+  a hash of it, so refits, selections and drift checks over the same labels keep the same
+  ones, whatever the order. The drift monitor makes one estimate over both windows.
+- **Everywhere `exclude` applies:** threshold selection (auto and verify), answer sets, the
+  worker's refits and the drift monitor. Internally `exclude_revealed: bool` became
+  `revealed_labels`. Requests still take `exclude_revealed`, and `revealed_labels` too; both
+  together, contradicting, is a 422. The CLI takes `--correct-revealed` (with
+  `--exclude-revealed`: exit 2) on `calibrators refit`, `thresholds select`,
+  `conformal fit` and `simulate run`.
+- **Reports:** `deference` (assisted labels read, disagreements observed and expected, the
+  estimate, the bound used and how many were kept) on threshold and conformal bases, refit
+  results and the stored fit's `evaluation`. The CLI prints it on one line. A corrected fit's
+  inputs record `revealed_labels: correct`, so it is never `unchanged` against a fit that
+  used or excluded the labels. Unset and `exclude` behave exactly as before: stored inputs,
+  rule reasons and fingerprints are unchanged, and the committed seed-7 report regenerates
+  byte for byte (checked).
+- A new CI step runs a small simulation with `--correct-revealed` and checks every refit's
+  stored estimate.
+- Docs: a GUIDE section with real output and the simulation table, STATISTICS section 11,
+  REFERENCE, README (the item is done; two narrower ones replace it), the example routing file.
+
+**Measured** (simulator, seeds 1, 2, 3 and 7, 200 decisions per day, reviewers reveal the
+answer on half of the human items, steady phase pooled, true error from the ground truth).
+`ticket.queue`, 5% budget:
+
+- reviewers who then take the answer 80% of the time: `correct` automated 32.4% at
+  115/3626 = 3.2% true error, within 5% on every seed. `exclude`: 21.7% at 3.2%. Counted:
+  43.8% at 6.2%.
+- 40% of the time: `correct` 51.3% at 219/5751 = 3.8%, within 5% on every seed (3.6% to
+  4.1%). `exclude`: 21.7% at 3.2% (the same run as at 80%, since it never reads those
+  labels). Counted: 71.7% at 5.4%, above 5% on seeds 1 and 3.
+
+The stored estimates were 75% to 86% deference for the 80% reviewers and 15% to 61% for the
+40% ones. They are noisy and drift upward after the simulated drift. On seed 1 at 80%,
+`correct` automated 2.0% against 2.2% for `exclude`. `refund.eligible` erred 4.9% to 5.0%
+in every case, with a calibrated ECE of 0.004 to 0.011 (`exclude`: 0.006 to 0.009). On the
+21-day ticket history, `thresholds select --raw --correct-revealed` kept 200 of 2,099
+assisted labels: all 29 disagreements, where blind reviewers would have given 224.6. That
+moved the automated share only from 65.3% to 66.2%.
+
+**Checks:** `tests/test_deference.py` (30 cases; the database ones run on SQLite and
+PostgreSQL 16). It checks the estimate on data with a known deference rate, that the kept
+labels err at least like blind ones, and the edge cases: no deference, full deference, few
+assisted labels, too few reference labels and no assisted labels. It also checks stable and
+order-free sampling (with and without ids), that a larger bound keeps a subset, the stored
+dict, and the setting's resolution. Then the decision id on stored rows, selection, refits
+(calibrated value, evaluation, `unchanged` inputs, the skipped reason), the worker, the
+policy and its fingerprint, the routing refresh, the drift monitor, the API (including the
+422s), the CLI and `simulate`. `tests/test_assisted_labels.py` moved to the new signature.
+Locally (SQLite + PG 16, 2 workers, coverage on): 1,187 passed, 22 skipped (20 browser tests
+without `DGATE_TEST_BROWSER`, two SQLite-only skips), 99% coverage. ruff, format, strict mypy
+and build are clean; I ran the new CI step locally too.

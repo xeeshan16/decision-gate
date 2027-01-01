@@ -186,7 +186,9 @@ traffic in **shadow mode** and be compared with the primary on the same labeled 
   every label records whether it was given [blind or with the answer in
   view](docs/GUIDE.md#blind-and-assisted-labels); the API can withhold the answer outright,
   and a policy can [leave assisted labels out](docs/GUIDE.md#leaving-assisted-labels-out)
-  of refits, thresholds and drift checks.
+  of refits, thresholds and drift checks, or
+  [correct them](docs/GUIDE.md#correcting-assisted-labels-for-deference) for an estimate of
+  how often those reviewers deferred to the model.
 - [Reviewer identity](docs/GUIDE.md#reviewer-identity) from an authenticating proxy's
   header (with an optional shared secret), and a record of how each label's reviewer was
   known: `proxy`, `client` or `cli`.
@@ -433,11 +435,13 @@ CI runs on every push:
 
 ## What I'd do next
 
-- **Correct assisted labels instead of dropping them.** `revealed_labels: exclude` throws
-  away about half the labels when reviewers often look, and in the simulator the gate then
-  automated a third as much. Estimating how often revealed reviewers defer to the model
-  (from their agreement against blind ones) and down-weighting their labels would keep
-  some of that evidence.
+- **Deference per reviewer.** `revealed_labels: correct` estimates one deference rate for
+  everyone who revealed the answer. Reviewers differ, and an estimate per reviewer (pooled
+  toward the overall rate when one has few labels) would keep more of the careful ones'
+  labels and fewer of those who mostly take the model's answer.
+- **Assisted labels in shadow comparisons and the label delay report.** Both still read
+  every label, so a shadow candidate is judged partly on labels that agree with the
+  primary model.
 
 ## License
 

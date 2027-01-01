@@ -17,7 +17,8 @@ Contents: [the core quantity](#1-the-core-quantity) ·
 [what the simulator shows](#8-what-the-simulator-shows) ·
 [label delay](#9-label-delay) ·
 [segments](#10-segments) ·
-[limits](#11-what-is-not-guaranteed)
+[assisted labels](#11-assisted-labels) ·
+[limits](#12-what-is-not-guaranteed)
 
 ## 1. The core quantity
 
@@ -436,7 +437,45 @@ channel says nothing about difficulty; its corrections were never activated, no 
 back, and the results are the same as without segments, including a 9.2% true error under
 drift that segments on the wrong field do nothing about.
 
-## 11. What is not guaranteed
+## 11. Assisted labels
+
+A reviewer who revealed the model's answer before deciding (see the
+[guide](GUIDE.md#blind-and-assisted-labels)) gives an assisted label. Model it as: with
+probability `d` they *defer* (take the model's answer), otherwise they answer as a blind
+reviewer would, and whether they defer does not depend on whether the model is right at a
+given confidence. At a decision where blind reviewers find the model wrong with probability
+`e`:
+
+- `P(disagree) = (1 - d) e`. Every disagreement is blind evidence;
+- `P(agree) = d + (1 - d)(1 - e)`, of which `(1 - d)(1 - e)` is blind agreement.
+
+`revealed_labels: correct` keeps every disagreement and keeps each agreement with
+probability `pi = (1 - d)(1 - e) / (d + (1 - d)(1 - e))`. The kept labels then hold
+disagreements at rate `(1 - d) e` and agreements at rate `(1 - d)(1 - e)` per assisted
+decision: a blind sample of `1 - d` of them, with error rate `e`. So fits and the
+fixed-sequence test (section 4) see data distributed like blind labels. The test stays
+exact because the kept labels are still whole labels, not weights.
+
+`d` is estimated from `O`, the disagreements observed, and `X = sum of e_i` over the
+assisted decisions, with `e_i` from an isotonic fit on every other label:
+`E[O] = (1 - d) X`, so `d = 1 - O / X`. `O` is a sum of independent Bernoulli variables, and
+a binomial with the same mean is at least as spread out (Hoeffding, 1956). So a
+Clopper-Pearson lower bound `O_low` on the binomial count gives a one-sided upper bound
+`d_up = 1 - O_low / X`, and the correction uses `d_up`. `pi` falls as `d` rises, so an
+overestimate keeps fewer agreements and makes the kept labels err *more* than blind ones,
+which errs on the side of automating less. The uncertainty in the `e_i` themselves is not
+in the bound: they come from an isotonic fit on the labels that are not assisted, and an
+`e` that is too low makes `d` look smaller (the risky way), one that is too high makes it
+look larger.
+
+Kept agreements are chosen by comparing a hash of the decision id with `pi`, not by a
+random draw, so the same labels always give the same kept set. In the simulator (guide,
+[correcting assisted labels](GUIDE.md#correcting-assisted-labels-for-deference)), the
+correction kept `ticket.queue` within its 5% budget on all four seeds, at 3.2% true error
+with reviewers who defer 80% of the time and 3.8% at 40%. It automated 32.4% and 51.3% of
+the traffic, against 21.7% when assisted labels are left out.
+
+## 12. What is not guaranteed
 
 - **Non-i.i.d. labels.** If outcomes arrive only for some kinds of decisions (for example,
   only disputed refunds get a label), every estimate above is biased toward that subset.

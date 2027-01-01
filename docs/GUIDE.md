@@ -22,6 +22,7 @@ statistics behind each step, see [STATISTICS.md](STATISTICS.md).
 - [Review queue](#review-queue)
   - [The reviewer page](#the-reviewer-page)
   - [Leaving assisted labels out](#leaving-assisted-labels-out)
+  - [Correcting assisted labels for deference](#correcting-assisted-labels-for-deference)
   - [Reviewer identity](#reviewer-identity)
 - [Drift monitoring](#drift-monitoring)
 - [Shadow mode](#shadow-mode)
@@ -690,7 +691,9 @@ Policy fields (all optional): `max_error_rate` (0.05), `confidence` (0.95), `bou
 promote on held-out log loss; `routing`: on the auto tier this policy would give, see
 [promotion on the routing tail](#promotion-on-the-routing-tail)) and `revealed_labels`
 (unset or `use`: every label counts; `exclude`: labels from reviewers who revealed the
-model's answer are left out, see [leaving assisted labels out](#leaving-assisted-labels-out)). `defaults` is
+model's answer are left out, see [leaving assisted labels out](#leaving-assisted-labels-out);
+`correct`: they are corrected for how often those reviewers defer to the model, see
+[correcting assisted labels](#correcting-assisted-labels-for-deference)). `defaults` is
 merged into every question's policy; a `default` policy covers questions that are not
 listed (without one they always go to a human). `dgate routing check` validates a file
 against the catalog and flags policies for unknown questions. A running server caches each
@@ -1069,10 +1072,104 @@ given in view of the answer. Keeping reviewers blind
 (`DGATE_REVIEW_WITHHOLD_ANSWERS=true`, and a page that doesn't offer "Show it" lightly)
 keeps the labels, and is the better fix where it is possible.
 
-**Limits.** `sent` labels count as blind: the API can't know what a client showed. Labels
-are left out, not down-weighted; a correction that estimates how much revealed reviewers
-defer to the model would keep some of their evidence. Shadow comparisons and the label
-delay report still read every label.
+**Limits.** `sent` labels count as blind: the API can't know what a client showed. All of
+the assisted labels are left out, including the disagreements, which are real evidence:
+[`correct`](#correcting-assisted-labels-for-deference) keeps those and part of the
+agreements. Shadow comparisons and the label delay report still read every label.
+
+### Correcting assisted labels for deference
+
+`revealed_labels: correct` keeps the part of the assisted labels that is blind evidence,
+instead of dropping them all. It assumes a reviewer who revealed the answer either
+*defers* (takes the model's answer as theirs), with some probability `d`, or answers as a
+blind reviewer would. Then:
+
+- an assisted label that **disagrees** with the model can't be deference, so it is kept;
+- an assisted label that **agrees** is deference or a blind agreement. Where blind
+  reviewers find the model wrong at rate `e`, a share
+  `(1 - d)(1 - e) / (d + (1 - d)(1 - e))` of the agreements are blind ones, and each
+  agreement is kept with that probability.
+
+What is kept then errs, at every confidence, like the reviews of those who didn't defer:
+like blind labels, on about `1 - d` of the assisted decisions. `e` comes from an isotonic
+fit of correctness on raw confidence over every label that is not assisted. `d` compares
+the disagreements the assisted labels show (`O`) with the errors blind reviewers would have
+found on the same decisions (`X`, the sum of `e`): `d = 1 - O / X`. The correction uses a
+one-sided 95% upper bound on `d` (from a Clopper-Pearson lower bound on `O`). A larger `d`
+keeps fewer agreements, so the kept labels can only err more than blind ones, never less.
+With few assisted labels the bound is wide and the correction keeps little. With no
+disagreements at all (everyone deferred) it keeps nothing, as `exclude` does. With fewer
+than 50 other labels to fit `e` on, it leaves every assisted label out and says so.
+
+Which agreements are kept is decided by a hash of the decision id, not a random draw. So
+refits, threshold selections and drift checks over the same labels keep the same ones, a
+refresh that reads the same labels gives the same rule, and as the estimate moves the kept
+set only gains or loses agreements at the margin. The drift monitor makes one estimate over
+its reference and current windows together, so a window full of assisted labels doesn't
+change which of them count.
+
+It applies wherever `exclude` does: threshold selection (auto and verify), answer sets,
+the worker's refits and the drift monitor. By hand: `"revealed_labels": "correct"` on
+`POST /v1/calibrators/refit`, `/v1/thresholds/select` and `/v1/conformal/fit`, and
+`--correct-revealed` on `dgate calibrators refit`, `dgate thresholds select`, `dgate
+conformal fit` and `dgate simulate run`. Responses carry the estimate (`deference`: the
+assisted labels read, disagreements observed and expected, the estimate, the bound used
+and how many were kept). `revealed_excluded` / `excluded_revealed` count the agreements it
+dropped, and a stored fit keeps the estimate in its `evaluation`.
+
+The same simulated ticket history as above:
+
+```text
+$ dgate thresholds select ticket.queue --max-error-rate 0.05 --holdout 0 --raw --correct-revealed
+ticket.queue@v1: 4200 labeled, scores from raw; 2301 used, 0 held out, 1899 left out (2099 assisted, deference 87% (<= 91% at 95%), 200 kept)
+accept score >= 0.9990: 66.2% of decisions, precision 0.9599 (1462/1523), 95% lower bound 0.9507 >= target 0.9500; the next candidate 0.9989 failed
+$ dgate calibrators refit ticket.queue --correct-revealed --no-activate
+ticket.queue@v1              candidate  n=2301   isotonic held-out log loss 0.2743 beats raw 0.5719, active v1 0.2908 (2099 assisted, deference 87% (<= 91% at 95%), 200 kept)  [v2 f726ef11-1891-459e-8f77-4f8e7fe07436]
+```
+
+The 2,099 assisted labels hold 29 disagreements where blind reviewers would have given
+224.6, so the estimate is 87% deference. The simulated reviewers take the answer 80% of
+the time; this history happens to hold fewer of their own disagreements than that predicts
+(about 45). The correction keeps the 29 and 171 of the 2,070 agreements. Here that changes
+little: the labels it adds barely move the threshold (65.3% automated with `exclude`, 66.2%
+here).
+
+**What it does to the gate.** The full simulation, as in the table above (seeds 1, 2, 3
+and 7, reviewers reveal the answer on half of the `human` items, steady phase pooled over
+the seeds, true error from the simulation's ground truth). `ticket.queue`, 5% budget; blind
+reviewers automate 70.5% at 4.8%:
+
+| reviewers who revealed take the answer | `revealed_labels` | automated (mean) | true auto error | seeds above 5% |
+| --- | --- | ---: | ---: | --- |
+| 80% of the time | unset (counted) | 43.8% | 303/4907 = 6.2% | 1, 3 and 7 |
+| | `exclude` | 21.7% | 77/2435 = 3.2% | none |
+| | `correct` | 32.4% | 115/3626 = 3.2% | none (0.0% to 4.1%) |
+| 40% of the time | unset (counted) | 71.7% | 432/8028 = 5.4% | 1 and 3 (6.7%, 5.6%) |
+| | `exclude` | 21.7% | 77/2435 = 3.2% | none |
+| | `correct` | 51.3% | 219/5751 = 3.8% | none (3.6% to 4.1%) |
+
+`exclude` gives the same run whatever the reviewers do once they've looked, because it never
+reads their labels. Per seed at 80%, `correct` automated 2.0%, 55.0%, 38.8% and 33.7%, against
+2.2%, 30.6%, 20.9% and 33.4% with `exclude`: more on two seeds, about the same on the other
+two. At 40% it automated 43% to 56% on every seed, where `exclude` ranged from 2.2% to 33.4%.
+The estimates the refits stored were 75% to 86% deference for the 80% reviewers and 15% to
+61% for the 40% ones. They are noisy, with a few hundred expected disagreements, and they
+rise after the drift, when the blind labels err more at the same confidence. For
+`refund.eligible` (10% budget) the auto tier erred 4.9% to 5.0% in every case, and the
+calibrated ECE over the steady phase was 0.004 to 0.011 with `correct`, against 0.006 to
+0.009 with `exclude`.
+
+So with reviewers who defer often, `correct` keeps about what the disagreements are worth.
+With reviewers who mostly answer for themselves, it keeps most of their labels, and the gate
+automates more than twice as much as with `exclude`, within the budget on every seed. Blind
+reviewers are still better: nothing needs estimating.
+
+**Limits.** The model is one deference rate for everyone. It assumes a reviewer defers as
+often when the model is wrong as when it is right, given its confidence. A reviewer who
+defers more when the model is wrong makes `d` look smaller than it is, and the split by
+exposure in the calibration report is the place to look for that. Reviewers who don't
+defer are assumed to be as accurate as blind ones. The error rates `e` come from all other
+labels in the window, pooled over time and segments.
 
 ### Reviewer identity
 
@@ -1562,7 +1659,8 @@ Options: `--dataset/-d` (repeatable), `--per-day`, `--history-days`, `--steady-d
 (the refit promotion rule), `--reveal-rate` and `--anchoring` (reviewers who look at the
 model's answer on that share of human items, and then take it with that chance; see
 [leaving assisted labels out](#leaving-assisted-labels-out)), `--exclude-revealed`
-(`revealed_labels: exclude` on the example policies), `--segments` (declare the refund category and the ticket channel
+(`revealed_labels: exclude` on the example policies), `--correct-revealed`
+(`revealed_labels: correct`), `--segments` (declare the refund category and the ticket channel
 as [segments](#segments), gate them, and report the true error of each; see the
 [seed-7 report](reports/simulation-segments-seed-7.md)), `--routing` (defaults to the example policies; a policy's
 `calibrator_promotion: routing` applies to the simulated refits),
