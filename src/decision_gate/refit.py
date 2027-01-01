@@ -85,7 +85,7 @@ from typing import Any, Literal, get_args
 
 import numpy as np
 
-from decision_gate.assisted_labels import keep_labels
+from decision_gate.assisted_labels import DeferenceEstimate, RevealedLabels, keep_labels
 from decision_gate.backends.base import answer_key
 from decision_gate.bounds import BOUND_METHODS, BoundMethod
 from decision_gate.calibrators import (
@@ -746,6 +746,8 @@ class RefitResult:
     revealed_excluded: int = 0
     """Labels left out because the reviewer had revealed the model's answer; ``labeled``
     counts only the labels the fit read."""
+    deference: DeferenceEstimate | None = None
+    """How ``revealed_labels="correct"`` corrected the assisted labels, when there were any."""
 
     @property
     def question_key(self) -> str:
@@ -780,7 +782,7 @@ class RefitJob:
         force: bool = False,
         label_maturity_hours: float | None = None,
         routing_tail: RoutingTail | None = None,
-        exclude_revealed: bool = False,
+        revealed_labels: RevealedLabels | None = None,
     ) -> RefitResult:
         """Fit, compare and store one question version's calibrator.
 
@@ -790,9 +792,9 @@ class RefitJob:
         that old (an earlier ``until`` still applies), so the newest, still partly
         labeled decisions neither train nor judge a calibrator. ``routing_tail`` promotes
         on the auto tier the candidate would give instead (see the module docstring).
-        ``exclude_revealed`` leaves out labels a reviewer gave after revealing the model's
-        answer, from training and held-out data alike (see
-        :mod:`decision_gate.assisted_labels`).
+        ``revealed_labels`` leaves out (``exclude``) or corrects for deference
+        (``correct``) the labels a reviewer gave after revealing the model's answer, in
+        training and held-out data alike (see :mod:`decision_gate.assisted_labels`).
         """
         if method not in METHOD_CHOICES:
             raise CalibrationError(f"unknown method {method!r}; choose from {METHOD_CHOICES}")
@@ -812,14 +814,14 @@ class RefitJob:
         ):
             raise CalibrationError("label_maturity_hours must be a positive number of hours")
         until = earlier(until, maturity_cutoff(self._clock(), label_maturity_hours))
-        rows, revealed = keep_labels(
+        rows, revealed, deference = keep_labels(
             await self._outcomes.labeled_rows(
                 question_id=question_id,
                 question_version=question_version,
                 since=since,
                 until=until,
             ),
-            exclude_revealed=exclude_revealed,
+            revealed_labels=revealed_labels,
         )
         # labeled_rows orders by question then decision time, so one question version's
         # rows are already oldest first.
@@ -828,8 +830,13 @@ class RefitJob:
             "question_version": question_version,
             "labeled": len(rows),
             "revealed_excluded": revealed,
+            "deference": deference,
         }
         left_out = f" ({revealed} with the model's answer revealed left out)" if revealed else ""
+        if deference is not None:
+            left_out = (
+                f" ({revealed} of {deference.revealed} with the model's answer revealed left out)"
+            )
         if len(rows) < min_count:
             return RefitResult(
                 **result_base,
@@ -855,11 +862,13 @@ class RefitJob:
             inputs["label_maturity_hours"] = label_maturity_hours
         if routing_tail is not None:
             inputs["routing_tail"] = routing_tail.as_dict()
-        if exclude_revealed:
+        if revealed_labels == "exclude":
             # Only when set, like the options above. The digest already covers which rows
             # were left out; this keeps a fit that left none out from matching one that
             # would have used them.
             inputs["exclude_revealed"] = True
+        elif revealed_labels == "correct":
+            inputs["revealed_labels"] = "correct"
         if not force:
             newest = await self._calibrators.find(
                 question_id=question_id, question_version=question_version, limit=1
@@ -1037,7 +1046,12 @@ class RefitJob:
                 "comparison": {"against": compared_with, **comparison.as_dict()},
                 **({"routing_tail": tail.as_dict()} if tail is not None else {}),
                 **({"segments": segment_gain} if segment_gain is not None else {}),
-                **({"revealed_excluded": revealed} if exclude_revealed else {}),
+                **(
+                    {"revealed_excluded": revealed}
+                    if revealed_labels in ("exclude", "correct")
+                    else {}
+                ),
+                **({"deference": deference.as_dict()} if deference is not None else {}),
                 "inputs": inputs,
             },
         )

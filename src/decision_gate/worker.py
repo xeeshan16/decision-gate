@@ -271,9 +271,9 @@ class MaintenanceWorker:
             # The labels a calibrator learns from settle no faster than the ones its
             # thresholds are selected on.
             options.setdefault("label_maturity_hours", policy.label_maturity_hours)
-        if policy is not None and policy.exclude_revealed:
+        if policy is not None and policy.revealed_labels in ("exclude", "correct"):
             # A calibrator learns from the same labels its thresholds are selected on.
-            options.setdefault("exclude_revealed", True)
+            options.setdefault("revealed_labels", policy.revealed_labels)
         tail = policy.routing_tail() if policy is not None else None
         if tail is not None:
             # Promote the calibrator whose auto tier this policy would route better on.

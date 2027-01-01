@@ -125,6 +125,28 @@ ExcludeRevealedOption = Annotated[
         "tend to agree with it (a policy's revealed_labels: exclude).",
     ),
 ]
+CorrectRevealedOption = Annotated[
+    bool,
+    typer.Option(
+        "--correct-revealed",
+        help="Correct labels a reviewer gave after revealing the model's answer for how "
+        "often such reviewers defer to it: keep every disagreement and the share of "
+        "agreements a blind reviewer would have given (a policy's revealed_labels: "
+        "correct).",
+    ),
+]
+
+
+def _revealed_mode(exclude_revealed: bool, correct_revealed: bool) -> str | None:
+    """The revealed_labels setting the two flags ask for (exit 2 when both are given)."""
+    if exclude_revealed and correct_revealed:
+        typer.echo("error: give --exclude-revealed or --correct-revealed, not both", err=True)
+        raise typer.Exit(code=2)
+    if correct_revealed:
+        return "correct"
+    return "exclude" if exclude_revealed else None
+
+
 MinImprovementOption = Annotated[
     float,
     typer.Option(
@@ -1033,7 +1055,9 @@ async def _with_refit_job(database_url: str, work: Any) -> Any:
 
 def _print_refit(result: RefitResult) -> None:
     line = f"{result.question_key:<28} {result.outcome:<10} n={result.labeled:<6} {result.reason}"
-    if result.revealed_excluded:
+    if result.deference is not None:
+        line += f" ({result.deference.describe()})"
+    elif result.revealed_excluded:
         line += f" ({result.revealed_excluded} labels left out: answer revealed)"
     if result.record is not None:
         line += f"  [v{result.record.version} {result.record.id}]"
@@ -1090,6 +1114,7 @@ def calibrators_refit(
         ),
     ] = "log_loss",
     exclude_revealed: ExcludeRevealedOption = False,
+    correct_revealed: CorrectRevealedOption = False,
     routing: RoutingPath = None,
     questions: OptionalCatalogPath = None,
     as_json: Annotated[bool, typer.Option("--json", help="Print JSON instead.")] = False,
@@ -1133,7 +1158,7 @@ def calibrators_refit(
         "activate": activate,
         "force": force,
         "label_maturity_hours": label_maturity_hours,
-        "exclude_revealed": exclude_revealed,
+        "revealed_labels": _revealed_mode(exclude_revealed, correct_revealed),
         **_improvement_options(min_improvement, improvement_confidence),
     }
     tail_for: Any = None
@@ -1308,7 +1333,9 @@ def _basis_line(basis: Any) -> str:
         line += f", {basis.excluded_training} skipped (calibrator training data)"
     if basis.reused_training:
         line += f", {basis.reused_training} reused (the calibrator preserves their order)"
-    if basis.excluded_revealed:
+    if basis.deference is not None:
+        line += f", {basis.excluded_revealed} left out ({basis.deference.describe()})"
+    elif basis.excluded_revealed:
         line += f", {basis.excluded_revealed} left out (answer revealed to the reviewer)"
     return line
 
@@ -1336,6 +1363,7 @@ def thresholds_select(
     until: UntilOption = None,
     use_calibrator: CalibratorOption = True,
     exclude_revealed: ExcludeRevealedOption = False,
+    correct_revealed: CorrectRevealedOption = False,
     curve_points: Annotated[
         int, typer.Option("--curve", min=0, help="Curve rows to show (JSON: 10 by default).")
     ] = 0,
@@ -1363,6 +1391,7 @@ def thresholds_select(
             until=_as_utc(until),
             use_calibrator=use_calibrator,
             exclude_revealed=exclude_revealed,
+            revealed_labels="correct" if correct_revealed else None,
             curve_points=(curve_points or 10) if as_json else curve_points,
         )
     except ValidationError as exc:
@@ -1381,7 +1410,7 @@ def thresholds_select(
             since=request.since,
             until=request.until,
             use_calibrator=request.use_calibrator,
-            exclude_revealed=request.exclude_revealed,
+            revealed_labels=request.labels_mode,
         )
 
     try:
@@ -1426,6 +1455,7 @@ def conformal_fit(
     until: UntilOption = None,
     use_calibrator: CalibratorOption = True,
     exclude_revealed: ExcludeRevealedOption = False,
+    correct_revealed: CorrectRevealedOption = False,
     questions: OptionalCatalogPath = None,
     as_json: Annotated[bool, typer.Option("--json", help="Print JSON instead.")] = False,
     url: DatabaseURL = None,
@@ -1447,6 +1477,7 @@ def conformal_fit(
             until=_as_utc(until),
             use_calibrator=use_calibrator,
             exclude_revealed=exclude_revealed,
+            revealed_labels="correct" if correct_revealed else None,
         )
     except ValidationError as exc:
         typer.echo(f"error: {exc.errors()[0]['msg']}", err=True)
@@ -1462,7 +1493,7 @@ def conformal_fit(
             since=request.since,
             until=request.until,
             use_calibrator=request.use_calibrator,
-            exclude_revealed=request.exclude_revealed,
+            revealed_labels=request.labels_mode,
         )
 
     try:
@@ -1620,8 +1651,10 @@ def _policy_line(policy: Any) -> str:
         line += ", calibrators promoted on the routing tail"
     if policy.min_segment_labeled is not None:
         line += f", min {policy.min_segment_labeled} labeled per declared segment"
-    if policy.exclude_revealed:
+    if policy.revealed_labels == "exclude":
         line += ", labels given with the answer revealed left out"
+    elif policy.revealed_labels == "correct":
+        line += ", labels given with the answer revealed corrected for deference"
     return line
 
 
@@ -2586,6 +2619,14 @@ def simulate_run(
             "--routing; set it in the file instead).",
         ),
     ] = False,
+    correct_revealed: Annotated[
+        bool,
+        typer.Option(
+            "--correct-revealed",
+            help="Set revealed_labels: correct on the built-in policies (ignored with "
+            "--routing; set it in the file instead).",
+        ),
+    ] = False,
     outcome_rate: Annotated[
         float,
         typer.Option(min=0.0, max=1.0, help="Share of auto decisions whose truth arrives later."),
@@ -2669,7 +2710,7 @@ def simulate_run(
         from decision_gate.simulator.engine import default_routing
 
         policies = default_routing(
-            segments=segments, revealed_labels="exclude" if exclude_revealed else None
+            segments=segments, revealed_labels=_revealed_mode(exclude_revealed, correct_revealed)
         )
 
     def progress(day: int, total: int) -> None:

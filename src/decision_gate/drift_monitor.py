@@ -48,7 +48,7 @@ from typing import Any
 import numpy as np
 
 from decision_gate.alerts import AlertError, AlertSink
-from decision_gate.assisted_labels import without_revealed
+from decision_gate.assisted_labels import keep_labels, without_revealed
 from decision_gate.backends.base import answer_key
 from decision_gate.bounds import interval, upper_bound
 from decision_gate.calibrators import CalibrationError, load_calibrator
@@ -167,6 +167,14 @@ class DriftMonitor:
             # more of them would hide an error rate going up.
             ref_rows, _ = without_revealed(ref_rows)
             cur_rows, _ = without_revealed(cur_rows)
+        elif policy.revealed_labels == "correct":
+            # One estimate for both windows, so a change in how many assisted labels each
+            # window holds doesn't change which of them count.
+            kept = {
+                id(r) for r in keep_labels([*ref_rows, *cur_rows], revealed_labels="correct").rows
+            }
+            ref_rows = [r for r in ref_rows if id(r) in kept]
+            cur_rows = [r for r in cur_rows if id(r) in kept]
 
         record = await self._calibrators.active(question.id, question.version)
         rule_current = (
@@ -405,7 +413,7 @@ class DriftMonitor:
                 since=as_utc(check.window_start),
                 until=as_utc(check.window_end),
                 only_segments=automated_segments(current),
-                exclude_revealed=policy.exclude_revealed,
+                revealed_labels=policy.revealed_labels,
             )
         except SelectionError as exc:
             return None, f"no threshold can be selected on the window: {exc}"

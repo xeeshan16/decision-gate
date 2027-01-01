@@ -11,12 +11,13 @@ from typing import Annotated, Any, Literal, get_args
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request, Response, status
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from decision_gate import __version__
 from decision_gate.alerts import AlertSink
+from decision_gate.assisted_labels import RevealedLabels, resolve_mode
 from decision_gate.backends import DecisionBackend
 from decision_gate.backends.base import BackendError
 from decision_gate.backends.factory import build_backend, build_shadow_backend
@@ -362,7 +363,15 @@ class RefitIn(BaseModel):
         default=False,
         description="Leave out labels a reviewer gave after revealing the model's answer "
         "(answer_exposure 'revealed'), which tend to agree with it. The routing policy's "
-        "revealed_labels: exclude does the same for the worker's refits.",
+        "revealed_labels: exclude does the same for the worker's refits. The same as "
+        "revealed_labels: 'exclude'.",
+    )
+    revealed_labels: RevealedLabels | None = Field(
+        default=None,
+        description="What to do with labels a reviewer gave after revealing the model's "
+        "answer, as a routing policy's revealed_labels: 'use', 'exclude', or 'correct' "
+        "(keep every disagreement and the share of agreements a blind reviewer would "
+        "have given, from an estimate of how often those reviewers deferred).",
     )
     promote_on: Literal["log_loss", "routing"] = Field(
         default="log_loss",
@@ -371,6 +380,15 @@ class RefitIn(BaseModel):
         "at the policy's confidence, promotes or rejects the fit, and otherwise log loss "
         "decides. Needs a routing policy for the question.",
     )
+
+    @model_validator(mode="after")
+    def _one_revealed_setting(self) -> RefitIn:
+        resolve_mode(self.revealed_labels, self.exclude_revealed)
+        return self
+
+    @property
+    def labels_mode(self) -> RevealedLabels | None:
+        return resolve_mode(self.revealed_labels, self.exclude_revealed)
 
 
 class RefitOut(BaseModel):
@@ -382,7 +400,12 @@ class RefitOut(BaseModel):
     revealed_excluded: int = Field(
         default=0,
         description="Labels left out because the reviewer had revealed the model's answer "
-        "(exclude_revealed); labeled counts only the labels the fit read.",
+        "(exclude_revealed, or dropped by revealed_labels: 'correct'); labeled counts "
+        "only the labels the fit read.",
+    )
+    deference: dict[str, Any] | None = Field(
+        default=None,
+        description="With revealed_labels: 'correct', the deference estimate the fit used.",
     )
     calibrator: CalibratorOut | None
 
@@ -395,6 +418,7 @@ class RefitOut(BaseModel):
             reason=result.reason,
             labeled=result.labeled,
             revealed_excluded=result.revealed_excluded,
+            deference=result.deference.as_dict() if result.deference else None,
             calibrator=CalibratorOut.from_record(result.record) if result.record else None,
         )
 
@@ -850,7 +874,7 @@ def create_app(
                 force=request.force,
                 label_maturity_hours=request.label_maturity_hours,
                 routing_tail=routing_tail,
-                exclude_revealed=request.exclude_revealed,
+                revealed_labels=request.labels_mode,
             )
         except CalibrationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc

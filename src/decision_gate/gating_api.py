@@ -9,6 +9,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from decision_gate.assisted_labels import RevealedLabels, resolve_mode
 from decision_gate.bounds import BoundMethod
 from decision_gate.conformal import DEFAULT_ALPHA, ConformalEvaluation, ConformalMethod
 from decision_gate.questions import QuestionCatalog
@@ -50,8 +51,25 @@ class _WindowIn(BaseModel):
     exclude_revealed: bool = Field(
         default=False,
         description="Leave out labels a reviewer gave after revealing the model's answer "
-        "(answer_exposure 'revealed'), as a policy with revealed_labels: exclude does.",
+        "(answer_exposure 'revealed'), as a policy with revealed_labels: exclude does. The "
+        "same as revealed_labels: 'exclude'.",
     )
+    revealed_labels: RevealedLabels | None = Field(
+        default=None,
+        description="What to do with labels a reviewer gave after revealing the model's "
+        "answer, as a routing policy's revealed_labels: 'use', 'exclude', or 'correct' "
+        "(keep every disagreement and the share of agreements a blind reviewer would "
+        "have given, from an estimate of how often those reviewers deferred).",
+    )
+
+    @model_validator(mode="after")
+    def _one_revealed_setting(self) -> _WindowIn:
+        resolve_mode(self.revealed_labels, self.exclude_revealed)
+        return self
+
+    @property
+    def labels_mode(self) -> RevealedLabels | None:
+        return resolve_mode(self.revealed_labels, self.exclude_revealed)
 
 
 class ThresholdSelectIn(_WindowIn):
@@ -104,7 +122,13 @@ class BasisOut(BaseModel):
     excluded_revealed: int = Field(
         default=0,
         description="Left out because the reviewer had revealed the model's answer "
-        "(exclude_revealed).",
+        "(exclude_revealed, or dropped by revealed_labels: 'correct').",
+    )
+    deference: dict[str, Any] | None = Field(
+        default=None,
+        description="With revealed_labels: 'correct', the deference estimate: assisted "
+        "labels read, disagreements observed and expected from blind labels, the "
+        "estimate and the upper bound used, and how many were kept.",
     )
     selection_count: int
     holdout_count: int
@@ -121,6 +145,7 @@ class BasisOut(BaseModel):
             excluded_training=basis.excluded_training,
             reused_training=basis.reused_training,
             excluded_revealed=basis.excluded_revealed,
+            deference=basis.deference.as_dict() if basis.deference else None,
             selection_count=basis.selection_count,
             holdout_count=basis.holdout_count,
             score_source=basis.score_source,
@@ -302,7 +327,7 @@ def gating_router(catalog: QuestionCatalog, analyzer: GateAnalyzer) -> APIRouter
                 since=request.since,
                 until=request.until,
                 use_calibrator=request.use_calibrator,
-                exclude_revealed=request.exclude_revealed,
+                revealed_labels=request.labels_mode,
             )
         except SelectionError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -326,7 +351,7 @@ def gating_router(catalog: QuestionCatalog, analyzer: GateAnalyzer) -> APIRouter
                 since=request.since,
                 until=request.until,
                 use_calibrator=request.use_calibrator,
-                exclude_revealed=request.exclude_revealed,
+                revealed_labels=request.labels_mode,
             )
         except SelectionError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc

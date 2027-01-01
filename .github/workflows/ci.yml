@@ -114,6 +114,18 @@ jobs:
             and ([.events[] | select(.kind == "refit") | .evaluation.revealed_excluded > 0]
                  | length > 0 and all)' assisted.json
 
+      - name: Assisted labels are corrected for deference
+        run: |
+          # The same reviewers with revealed_labels: correct: every refit stores a
+          # deference estimate, keeps every disagreement and drops some agreements.
+          uv run dgate simulate run -d ticket -n 100 --history-days 4 --steady-days 2 \
+            --drift-days 0 --reveal-rate 0.5 --anchoring 0.8 --correct-revealed --quiet \
+            --json corrected.json
+          jq -e '[.questions[0].events[] | select(.kind == "refit") | .evaluation.deference]
+            | length > 0 and all(.revealed > 0 and .kept >= .disagreements
+                                 and .kept < .revealed and .upper >= .deference)' \
+            corrected.json
+
       - name: Smoke test the API against PostgreSQL
         env:
           DGATE_DATABASE_URL: ${{ env.DGATE_TEST_DATABASE_URL }}

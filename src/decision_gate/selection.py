@@ -33,7 +33,7 @@ from typing import Literal
 
 import numpy as np
 
-from decision_gate.assisted_labels import keep_labels
+from decision_gate.assisted_labels import DeferenceEstimate, RevealedLabels, keep_labels
 from decision_gate.backends.base import answer_key
 from decision_gate.bounds import BoundMethod
 from decision_gate.calibrators import (
@@ -103,7 +103,9 @@ class DataBasis:
     """Eligible decisions left out because their segment is not automated."""
     excluded_revealed: int = 0
     """Labeled decisions left out because the reviewer had revealed the model's answer
-    (``exclude_revealed``; see :mod:`decision_gate.assisted_labels`)."""
+    (``revealed_labels``; see :mod:`decision_gate.assisted_labels`)."""
+    deference: DeferenceEstimate | None = None
+    """How ``revealed_labels="correct"`` corrected the assisted labels, when there were any."""
 
     @property
     def question_key(self) -> str:
@@ -191,6 +193,7 @@ class _Counts:
     training: int = 0
     reused: int = 0
     revealed: int = 0
+    deference: DeferenceEstimate | None = None
 
 
 class GateAnalyzer:
@@ -206,7 +209,7 @@ class GateAnalyzer:
         until: datetime | None,
         use_calibrator: bool,
         purpose: Purpose,
-        exclude_revealed: bool = False,
+        revealed_labels: RevealedLabels | None = None,
     ) -> tuple[list[LabeledRow], _Counts, CalibratorRecord | None, AnyCalibrator | None]:
         """``(eligible rows, what was left out or reused, calibrator record, calibrator)``."""
         every_row = await self._outcomes.labeled_rows(
@@ -215,26 +218,26 @@ class GateAnalyzer:
             since=since,
             until=until,
         )
-        rows, revealed = keep_labels(every_row, exclude_revealed=exclude_revealed)
+        rows, revealed, deference = keep_labels(every_row, revealed_labels=revealed_labels)
         record = (
             await self._calibrators.active(question.id, question.version)
             if use_calibrator
             else None
         )
         if record is None:
-            return rows, _Counts(revealed=revealed), None, None
+            return rows, _Counts(revealed=revealed, deference=deference), None, None
         try:
             calibrator = load_calibrator(record.method, record.params)
         except CalibrationError as exc:
             raise SelectionError(f"the active calibrator cannot be loaded: {exc}") from exc
         if record.trained_until is None:  # pragma: no cover - the refit job records it
-            return rows, _Counts(revealed=revealed), record, calibrator
+            return rows, _Counts(revealed=revealed, deference=deference), record, calibrator
         cutoff = record.trained_until
         after = [r for r in rows if r.created_at is None or r.created_at > cutoff]
         if reuses_training_data(calibrator, question, purpose):
-            counts = _Counts(reused=len(rows) - len(after), revealed=revealed)
+            counts = _Counts(reused=len(rows) - len(after), revealed=revealed, deference=deference)
             return rows, counts, record, calibrator
-        counts = _Counts(training=len(rows) - len(after), revealed=revealed)
+        counts = _Counts(training=len(rows) - len(after), revealed=revealed, deference=deference)
         return after, counts, record, calibrator
 
     async def thresholds(
@@ -251,7 +254,7 @@ class GateAnalyzer:
         use_calibrator: bool = True,
         min_segment_labeled: int | None = None,
         only_segments: Collection[str] | None = None,
-        exclude_revealed: bool = False,
+        revealed_labels: RevealedLabels | None = None,
     ) -> ThresholdReport:
         """Select the automation threshold for one question version.
 
@@ -260,8 +263,9 @@ class GateAnalyzer:
         threshold will be applied to, and the report says which segments the labels allow
         automating (see :func:`segment_evidence`). ``only_segments`` leaves out every
         other segment instead: the drift monitor re-selects for the segments a rule
-        already automates. ``exclude_revealed`` leaves out labels a reviewer gave after
-        revealing the model's answer (see :mod:`decision_gate.assisted_labels`).
+        already automates. ``revealed_labels`` leaves out (``exclude``) or corrects for
+        deference (``correct``) the labels a reviewer gave after revealing the model's
+        answer (see :mod:`decision_gate.assisted_labels`).
         """
         if min_segment_labeled is not None and holdout:
             raise SelectionError("segment evidence needs every label: use holdout=0")
@@ -271,7 +275,7 @@ class GateAnalyzer:
             until=until,
             use_calibrator=use_calibrator,
             purpose="thresholds",
-            exclude_revealed=exclude_revealed,
+            revealed_labels=revealed_labels,
         )
         every_row = rows
         if min_segment_labeled is not None:
@@ -291,6 +295,7 @@ class GateAnalyzer:
             reused_training=left.reused,
             excluded_segments=left_out,
             excluded_revealed=left.revealed,
+            deference=left.deference,
         )
         if n_select == 0:
             return ThresholdReport(
@@ -381,7 +386,7 @@ class GateAnalyzer:
         since: datetime | None = None,
         until: datetime | None = None,
         use_calibrator: bool = True,
-        exclude_revealed: bool = False,
+        revealed_labels: RevealedLabels | None = None,
     ) -> ConformalReport:
         """Calibrate a split-conformal predictor for a choice or predicate question."""
         if isinstance(question, ScoreQuestion):
@@ -399,7 +404,7 @@ class GateAnalyzer:
             until=until,
             use_calibrator=use_calibrator,
             purpose="conformal",
-            exclude_revealed=exclude_revealed,
+            revealed_labels=revealed_labels,
         )
         n_fit = split_point(len(rows), holdout)
         basis = DataBasis(
@@ -413,6 +418,7 @@ class GateAnalyzer:
             calibrator=record if isinstance(calibrator, TemperatureScaler) else None,
             reused_training=left.reused if isinstance(calibrator, TemperatureScaler) else 0,
             excluded_revealed=left.revealed,
+            deference=left.deference,
         )
         if n_fit == 0:
             return ConformalReport(

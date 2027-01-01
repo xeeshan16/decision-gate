@@ -39,7 +39,7 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from decision_gate.assisted_labels import RevealedLabels
+from decision_gate.assisted_labels import RevealedLabels, describe_mode
 from decision_gate.backends.base import answer_key
 from decision_gate.bounds import BoundMethod
 from decision_gate.calibrators import (
@@ -145,7 +145,10 @@ class RoutingPolicy(BaseModel):
         "do with labels from reviewers who asked to see the model's answer before deciding "
         "a human item (answer_exposure 'revealed'). Those labels tend to agree with the "
         "model, so they make it look better than it is. 'exclude' leaves them out; every "
-        "other label still counts. 'use' (the same as unset) counts them like any other.",
+        "other label still counts. 'correct' estimates how often those reviewers deferred "
+        "to the model (against the other labels) and keeps every disagreement and the "
+        "share of agreements a blind reviewer would have given. 'use' (the same as unset) "
+        "counts them like any other.",
     )
     min_segment_labeled: int | None = Field(
         default=None,
@@ -403,7 +406,7 @@ class RoutingRefresher:
             holdout=0.0,
             until=until,
             min_segment_labeled=gate,
-            exclude_revealed=policy.exclude_revealed,
+            revealed_labels=policy.revealed_labels,
         )
         basis = report.basis
         rule.calibrator_id = basis.calibrator.id if basis.calibrator else None
@@ -414,9 +417,10 @@ class RoutingRefresher:
             # The hours, not the moving cutoff: a refresh that reads the same decisions
             # must produce the same rule (see same_rule).
             scores += f", decisions at least {policy.label_maturity_hours:g}h old"
-        if policy.exclude_revealed:
+        mode = describe_mode(policy.revealed_labels)
+        if mode is not None:
             # The setting, not the count: the count changes only with the labels read.
-            scores += ", labels given with the model's answer revealed left out"
+            scores += f", {mode}"
         notes: list[str] = []
         evidence: dict[str, Any] = {}
         if report.segments is not None:
@@ -459,7 +463,7 @@ class RoutingRefresher:
                 min_accepted=policy.min_accepted,
                 holdout=0.0,
                 until=until,
-                exclude_revealed=policy.exclude_revealed,
+                revealed_labels=policy.revealed_labels,
             )
             assert verify.selection is not None
             threshold = verify.selection.threshold
@@ -479,7 +483,7 @@ class RoutingRefresher:
                     method=policy.conformal_method,
                     holdout=0.0,
                     until=until,
-                    exclude_revealed=policy.exclude_revealed,
+                    revealed_labels=policy.revealed_labels,
                 )
             except SelectionError as exc:
                 notes.append(f"answer sets: none ({exc})")

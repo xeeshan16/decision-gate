@@ -209,6 +209,8 @@ class LabeledRow:
     (``withheld``, ``revealed`` or ``sent``; see ``ReviewItemRecord.answer_exposure``).
     ``None`` for labels from anywhere else, and for reviews resolved before it was
     recorded."""
+    decision_id: uuid.UUID | None = None
+    """The decision's id, when read from the database (a stable key for sampling)."""
 
 
 class OutcomeRepository:
@@ -313,6 +315,7 @@ class OutcomeRepository:
                 DecisionRecord.created_at,
                 DecisionRecord.segment,
                 ReviewItemRecord.answer_exposure,
+                DecisionRecord.id,
             )
             .join(OutcomeRecord, OutcomeRecord.decision_id == DecisionRecord.id)
             # At most one review item per decision (unique), so this adds no rows.
@@ -348,6 +351,7 @@ class OutcomeRepository:
                     created_at=created_at,
                     segment=segment,
                     answer_exposure=exposure,
+                    decision_id=decision_id,
                 )
                 for (
                     qid,
@@ -362,6 +366,7 @@ class OutcomeRepository:
                     created_at,
                     segment,
                     exposure,
+                    decision_id,
                 ) in result.all()
             ]
 

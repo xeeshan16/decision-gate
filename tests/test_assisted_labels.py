@@ -199,8 +199,9 @@ def test_without_revealed_keeps_every_other_label_in_order() -> None:
     kept, dropped = without_revealed(rows)
     assert [r.answer_exposure for r in kept] == [None, "withheld", "sent"]
     assert dropped == 2
-    assert keep_labels(rows, exclude_revealed=False) == (rows, 0)
-    assert keep_labels(rows, exclude_revealed=True) == (kept, 2)
+    assert keep_labels(rows, revealed_labels=None) == (rows, 0, None)
+    assert keep_labels(rows, revealed_labels="use") == (rows, 0, None)
+    assert keep_labels(rows, revealed_labels="exclude") == (kept, 2, None)
 
 
 # --- The policy --------------------------------------------------------------------------
@@ -253,7 +254,7 @@ def thresholds(database_url: str, **options: Any) -> Any:
 def test_assisted_labels_lower_the_threshold_until_excluded(database_url: str) -> None:
     seed(database_url, layout())
     used = thresholds(database_url)
-    excluded = thresholds(database_url, exclude_revealed=True)
+    excluded = thresholds(database_url, revealed_labels="exclude")
 
     # Counting the assisted labels, middling answers look 92% right, so they automate.
     assert used.selection.threshold == pytest.approx(MID)
@@ -272,7 +273,7 @@ def test_conformal_sets_leave_them_out_too(database_url: str) -> None:
     async def work(outcomes: OutcomeRepository, calibrators: CalibratorRepository) -> Any:
         question = load_catalog(EXAMPLES / "questions.yaml").get(QUESTION)
         return await GateAnalyzer(outcomes, calibrators).conformal(
-            question, alpha=0.1, holdout=0.0, use_calibrator=False, exclude_revealed=True
+            question, alpha=0.1, holdout=0.0, use_calibrator=False, revealed_labels="exclude"
         )
 
     report = with_repos(database_url, work)
@@ -301,7 +302,7 @@ def calibrated_at(record: Any, confidence: float) -> float:
 def test_a_refit_without_assisted_labels_is_not_fooled_by_them(database_url: str) -> None:
     seed(database_url, layout())
     used = refit(database_url, activate=False)
-    excluded = refit(database_url, activate=False, exclude_revealed=True)
+    excluded = refit(database_url, activate=False, revealed_labels="exclude")
 
     assert (used.labeled, used.revealed_excluded) == (N_HIGH + N_MID + N_REVEALED, 0)
     assert (excluded.labeled, excluded.revealed_excluded) == (N_HIGH + N_MID, N_REVEALED)
@@ -320,13 +321,13 @@ def test_the_setting_is_part_of_what_makes_a_refit_unchanged(database_url: str) 
     seed(database_url, [(c, ok, e) for c, ok, e in layout() if e != "revealed"])
     assert refit(database_url).outcome in ("activated", "rejected")
     assert refit(database_url).outcome == "unchanged"
-    assert refit(database_url, exclude_revealed=True).outcome != "unchanged"
-    assert refit(database_url, exclude_revealed=True).outcome == "unchanged"
+    assert refit(database_url, revealed_labels="exclude").outcome != "unchanged"
+    assert refit(database_url, revealed_labels="exclude").outcome == "unchanged"
 
 
 def test_too_few_labels_says_how_many_were_left_out(database_url: str) -> None:
     seed(database_url, [(0.8, True, "revealed")] * 60 + [(0.8, True, None)] * 10)
-    result = refit(database_url, exclude_revealed=True)
+    result = refit(database_url, revealed_labels="exclude")
     assert result.outcome == "skipped"
     assert result.reason == (
         "10 labeled decisions (60 with the model's answer revealed left out), fewer than "
@@ -366,9 +367,9 @@ def test_the_worker_passes_the_policy_on() -> None:
     )
     for question in catalog.questions:
         run(worker._do_refit(question))
-    assert calls[QUESTION]["exclude_revealed"] is True
-    assert "exclude_revealed" not in calls["ticket.queue"]
-    assert "exclude_revealed" not in calls["ticket.handling_minutes"]
+    assert calls[QUESTION]["revealed_labels"] == "exclude"
+    assert "revealed_labels" not in calls["ticket.queue"]
+    assert "revealed_labels" not in calls["ticket.handling_minutes"]
 
 
 # --- The routing refresh and the drift monitor -------------------------------------------
